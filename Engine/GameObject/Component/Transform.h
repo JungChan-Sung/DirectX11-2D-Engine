@@ -1,6 +1,7 @@
 #pragma once
 
 #include <DirectXMath.h>
+#include <type_traits>
 #include <unordered_set>
 #include "Engine/GameObject/Component/Component.h"
 
@@ -13,26 +14,16 @@ namespace Engine
 			// 연산자 오버로딩(XMVECTOR, XMMATRIX)을 위해 사용
 			using namespace DirectX;
 
-			// XMVECTOR 타입은 SIMD(Single Instruction Multiple Data) 하드웨어 레스터에 대응
-			// 128비트 크기의 타입을 한번에 처리 가능
-			// XMMATRIX는 4개의 XMVECTOR로 이루어진 행렬
-			// 지역 변수나 전역변수는 XMVECTOR 또는 XMMATRIX를 사용하여도 되지만
-			// 클래스 멤버 변수로 저장할때는 XMFLAOT(Number) 또는 XMFLOAT(Number)X(Number)으로 저장
-			// 단, 2D에서도 XMMATRIX로 변환과정이 더 우세한 XMFLOAT4X4로 사용할 것
-			// XM_CALLCONV 호출 규약은 DirectXMath 함수를 이용하거나 변수를 이용할때 함수 앞에 붙일 것
-			// 트랜스폼의 경우 Matrix 누적 방식과 Transform 누적 방식이 있음
-			// Matrix 누적 방식은 정확한 값 계산이 되나 왜곡(Skew) 현상이 발생
-			// Transform 누적 방식은 직관성이 좋으나 오차가 발생할 수 있음
 			/**
-			 * @brief 트랜스폼 클래스 : 컴포넌트 상속
+			 * @brief 2D 게임 오브젝트의 로컬 및 월드 변환을 관리한다.
 			 * @date 2024-10-14
-			 * @class
-			 * 게임 오브젝트의 위치, 회전, 크기의 정보를 저장 및 제어
-			 * @warning
-			 * 트랜스폼의 Get 함수는 게임 로직에서만 사용할 것
-			 * 더티 비트를 사용하기에 클래스 함수 내에서 사용할 경우 오류 발생 가능
-			 * @todo
-			 * 트랜스폼 버그 테스트하기
+			 * @details
+			 * SRT 값은 게임 단위로 관리한다. 렌더링용 월드 행렬에만 WorldRatio를 적용한다.
+			 * Update 호출 전까지 위치, 회전, 크기마다 마지막으로 지정한 좌표계를 우선한다.
+			 * 행렬은 Update 시점 또는 갱신 전에 값이 필요한 경우에 계산한다.
+			 * 비균일 크기와 회전으로 생긴 전단은 월드 행렬에 보존한다. GetScale은 회전 축에 투영한 크기를 반환한다.
+			 * 2D 오일러 각도는 도 단위이며 벡터 오버로드는 Z 성분을 사용한다.
+			 * 부모의 역변환이 불가능할 때 월드 위치를 지정하면 기존 로컬 위치를 유지한다.
 			 */
 			class Transform : public Component
 			{
@@ -42,85 +33,93 @@ namespace Engine
 				// <트랜스폼 참조용 포인터>
 				using ChildTransforms = std::unordered_set<Transform*>;
 
-				// 트랜스폼 갱신 더티 비트
+				// 로컬 행렬과 월드 행렬의 재계산 범위
 				enum UpdateBits : DirtyBit
 				{
-					UPDATE_NONE = 0u,						// 처음 세팅
-					LOCAL_SCALE = 1u << 0u,					// 지역 좌표계 크기
-					LOCAL_ROTATION = 1u << 1u,				// 지역 좌표계 회전
-					LOCAL_POSITION = 1u << 2u,				// 지역 좌표계 위치
-					LOCAL_MATRIX = 1u << 3u,				// 지역 좌표계 행렬
-					LOCAL_SCALE_MATRIX = 1u << 4u,			// 지역 좌표계 크기 행렬
-					LOCAL_ROTATION_MATRIX = 1u << 5u,		// 지역 좌표계 회전 행렬
-					LOCAL_TRANSLATION_MATRIX = 1u << 6u,	// 지역 좌표계 위치 행렬
-					SCALE = 1u << 7u,						// 월드 좌표계 크기
-					ROTATION = 1u << 8u,					// 월드 좌표계 회전
-					POSITION = 1u << 9u,					// 월드 좌표계 위치
-					WORLD_MATRIX = 1u << 10u,				// 월드 좌표계 행렬
-					SCALE_MATRIX = 1u << 11u,				// 월드 좌표계 크기 행렬
-					ROTATION_MATRIX = 1u << 12u,			// 월드 좌표계 회전 행렬
-					TRANSLATION_MATRIX = 1u << 13u,			// 월드 좌표계 위치 행렬
+					UPDATE_NONE = 0u,
+					LOCAL_MATRIX = 1u << 3u,
+					LOCAL_SCALE_MATRIX = 1u << 4u,
+					LOCAL_ROTATION_MATRIX = 1u << 5u,
+					LOCAL_TRANSLATION_MATRIX = 1u << 6u,
+					SCALE = 1u << 7u,
+					ROTATION = 1u << 8u,
+					POSITION = 1u << 9u,
+					WORLD_MATRIX = 1u << 10u,
+					SCALE_MATRIX = 1u << 11u,
+					ROTATION_MATRIX = 1u << 12u,
+					TRANSLATION_MATRIX = 1u << 13u,
+
+					SCALE_DIRTY = WORLD_MATRIX | SCALE | SCALE_MATRIX,
+					ROTATION_DIRTY = WORLD_MATRIX | ROTATION | ROTATION_MATRIX,
+					POSITION_DIRTY = WORLD_MATRIX | POSITION | TRANSLATION_MATRIX,
+					ALL_WORLD_DIRTY = SCALE_DIRTY | ROTATION_DIRTY | POSITION_DIRTY
 				};
 
-				// 트랜스폼 설정 더티 비트
+				// 같은 항목에 로컬과 월드를 모두 지정하면 마지막 쓰기만 유지한다.
 				enum SetBits : DirtyBit
 				{
-					SET_NONE = 0u,									// 처음 세팅
-					LOCAL_VALUE_SET = 1u << 1u,						// 지역 좌표계 값 설정됨
-					WORLD_VALUE_SET = 1u << 2u,						// 월드 좌표계 값 설정됨
-					RECENT_LOCAL_SCALE_VALUE_UPDATED = 1u << 3u,	// 최근에 지역 좌표계 크기 값 갱신됨
-					RECENT_LOCAL_ROTATION_VALUE_UPDATED = 1u << 4u,	// 최근에 지역 좌표계 회전 값 갱신됨
-					RECENT_LOCAL_POSITION_VALUE_UPDATED = 1u << 5u,	// 최근에 지역 좌표계 위치 값 갱신됨
-					RECENT_SCALE_VALUE_UPDATED = 1u << 6u,			// 최근에 월드 좌표계 크기 값 갱신됨
-					RECENT_ROTATION_VALUE_UPDATED = 1u << 7u,		// 최근에 월드 좌표계 회전 값 갱신됨
-					RECENT_POSITION_VALUE_UPDATED = 1u << 8u,		// 최근에 월드 좌표계 위치 값 갱신됨
+					SET_NONE = 0u,
+					RECENT_LOCAL_SCALE_VALUE_UPDATED = 1u << 3u,
+					RECENT_LOCAL_ROTATION_VALUE_UPDATED = 1u << 4u,
+					RECENT_LOCAL_POSITION_VALUE_UPDATED = 1u << 5u,
+					RECENT_SCALE_VALUE_UPDATED = 1u << 6u,
+					RECENT_ROTATION_VALUE_UPDATED = 1u << 7u,
+					RECENT_POSITION_VALUE_UPDATED = 1u << 8u,
+
+					WORLD_VALUE_SET = RECENT_SCALE_VALUE_UPDATED | RECENT_ROTATION_VALUE_UPDATED | RECENT_POSITION_VALUE_UPDATED
 				};
 
 			private: // ==== [구성 요소] ====
 				Transform* parent;		// 부모 트랜스폼 참조용 포인터
 				ChildTransforms childs;	// 자식 트랜스폼 집합
-				DirtyBit updateBits;	// 갱신 더티 비트
-				DirtyBit setBits;		// 설정 더티 비트
-				bool isUpdated;			// 트랜스폼 갱신 되었는지 유무 여부
+				mutable DirtyBit updateBits;
+				DirtyBit setBits;
+				mutable bool isUpdated;
+				mutable bool hasCollapsedAxis = false;
 
 			private: // ==== [지역 좌표계 수치] ====
-				DirectX::XMFLOAT2 localScale;		// 지역 좌표계 크기
-				DirectX::XMFLOAT4 localRotation;	// 지역 좌표계 회전(쿼터니언)
-				float localRotationEuler;			// 지역 좌표계 회전(오일러)
-				DirectX::XMFLOAT2 localPosition;	// 지역 좌표계 위치
+				// 마지막 설정값을 기준으로 반대 좌표계의 값을 캐시한다. const 조회에서도 변경된 항목을 계산할 수 있다.
+				mutable DirectX::XMFLOAT2 localScale;		// 지역 좌표계 크기
+				mutable DirectX::XMFLOAT4 localRotation;	// 지역 좌표계 회전(쿼터니언)
+				mutable float localRotationEuler;			// 지역 좌표계 회전(오일러)
+				mutable DirectX::XMFLOAT2 localPosition;	// 지역 좌표계 위치
 
 			private: // ==== [지역 좌표계 행렬] ====
-				DirectX::XMFLOAT4X4 localMatrix;			// 지역 좌표계 행렬
-				DirectX::XMFLOAT4X4 localScaleMatrix;		// 지역 좌표계 크기 행렬
-				DirectX::XMFLOAT4X4 localRotationMatrix;	// 지역 좌표계 회전 행렬(쿼터니언)
-				DirectX::XMFLOAT4X4 localTranslationMatrix;	// 지역 좌표계 위치 행렬
+				mutable DirectX::XMFLOAT4X4 localMatrix;			// 지역 좌표계 행렬
+				mutable DirectX::XMFLOAT4X4 localScaleMatrix;		// 지역 좌표계 크기 행렬
+				mutable DirectX::XMFLOAT4X4 localRotationMatrix;	// 지역 좌표계 회전 행렬(쿼터니언)
+				mutable DirectX::XMFLOAT4X4 localTranslationMatrix;	// 지역 좌표계 위치 행렬
 
 			private: // ==== [월드 좌표계 수치] ====
-				DirectX::XMFLOAT2 scale;			// 월드 좌표계 크기
-				DirectX::XMFLOAT4 rotation;			// 월드 좌표계 회전(쿼터니언)
-				float rotationEuler;				// 월드 좌표계 회전(오일러)
-				DirectX::XMFLOAT2 position;			// 월드 좌표계 위치
+				mutable DirectX::XMFLOAT2 scale;			// 월드 좌표계 크기
+				mutable DirectX::XMFLOAT4 rotation;			// 월드 좌표계 회전(쿼터니언)
+				mutable float rotationEuler;				// 월드 좌표계 회전(오일러)
+				mutable DirectX::XMFLOAT2 position;			// 월드 좌표계 위치
 
 			private: // ==== [월드 좌표계 행렬] ====
-				DirectX::XMFLOAT4X4 worldMatrix;		// 월드 좌표계 행렬
-				DirectX::XMFLOAT4X4 scaleMatrix;		// 월드 좌표계 크기 행렬
-				DirectX::XMFLOAT4X4 rotationMatrix;		// 월드 좌표계 회전 행렬(쿼터니언)
-				DirectX::XMFLOAT4X4 translationMatrix;	// 월드 좌표계 위치 행렬
+				mutable DirectX::XMFLOAT4X4 worldMatrix;		// 월드 좌표계 행렬
+				mutable DirectX::XMFLOAT4X4 scaleMatrix;		// 월드 좌표계 크기 행렬
+				mutable DirectX::XMFLOAT4X4 rotationMatrix;		// 월드 좌표계 회전 행렬(쿼터니언)
+				mutable DirectX::XMFLOAT4X4 translationMatrix;	// 월드 좌표계 위치 행렬
 
 			private: // ==== [방향 수치] ====
-				DirectX::XMFLOAT2 up;		// 지역 좌표계 기준 위쪽 방향
-				DirectX::XMFLOAT2 right;	// 지역 좌표계 기준 오른쪽 방향
+				mutable DirectX::XMFLOAT2 up;		// 지역 좌표계 기준 위쪽 방향
+				mutable DirectX::XMFLOAT2 right;	// 지역 좌표계 기준 오른쪽 방향
 
 			public: // ==== [생성자 및 소멸자] ====
 				/** @param gameObject : 컴포넌트 소유자의 게임 오브젝트 참조용 포인터 */
 				Transform(GameObject* gameObject);
 				virtual ~Transform();
+				Transform(const Transform&) = delete;
+				Transform& operator=(const Transform&) = delete;
+				Transform(Transform&&) = delete;
+				Transform& operator=(Transform&&) = delete;
 
 			public: // ==== [Setup(컴포넌트) 재정의] ====
 				/**
 				 * @brief 트랜스폼 자원 해제
 				 * @details
-				 * 부모 참조 해제 및 부모에서 해당 트랜스폼을 계층 구조에서 제거
+				 * 양쪽 연결을 해제하고 살아 있는 자식은 로컬 변환을 유지한 채 루트로 분리한다.
 				 */
 				virtual void Release() override;
 
@@ -328,8 +327,8 @@ namespace Engine
 				/**
 				 * @brief 트랜스폼의 부모 설정
 				 * @details
-				 * 이전 부모가 있을 시 이전 부모 계층에서 해당 트랜스폼을 제거
-				 * 설정할 부모 계층에 해당 트랜스폼을 추가 후 트랜스폼 갱신
+				 * 부모가 바뀌어도 로컬 변환을 유지한다. nullptr로 분리할 수 있다.
+				 * 자기 자신이나 자손을 부모로 지정하면 기존 계층을 유지한다.
 				 * @param parent : 부모 트랜스폼 참조용 포인터
 				 */
 				void SetParent(Transform* parent);
@@ -441,225 +440,22 @@ namespace Engine
 				/** @return 지역 좌표계 오른쪽 방향 벡터 */
 				DirectX::XMVECTOR XM_CALLCONV GetRightVector() const;
 
-
 			public: // ==== [트랜스폼 갱신] ====
 				/** @return 트랜스폼 갱신 되었는지 여부 */
 				bool IsUpdated() const;
 				/** @brief 트랜스폼 갱신 되었는지 여부 리셋 */
 				void ResetUpdated();
 
-			private: // ==== [좌표계 갱신] ====
-				/**
-				 * @brief 트랜스폼 방향 갱신
-				 * @details
-				 * 지역 좌표계 방향(위쪽, 오른쪽) 갱신
-				 * @param localRotationMatrix : 갱신할 지역 회전 행렬
-				 */
-				void XM_CALLCONV UpdateDirection(DirectX::FXMMATRIX localRotationMatrix);
-
-				/** @brief 지역 좌표계 크기 값 갱신 */
-				void XM_CALLCONV UpdateLocalScale();
-				/** @brief 지역 좌표계 회전 값 갱신 */
-				void XM_CALLCONV UpdateLocalRotation();
-				/** @brief 지역 좌표계 위치 값 갱신 */
-				void XM_CALLCONV UpdateLocalPosition();
-
-				/** @brief 지역 좌표계 크기 행렬 갱신 */
-				void XM_CALLCONV UpdateLocalScaleMatrix();
-				/** @brief 지역 좌표계 회전 행렬 갱신 */
-				void XM_CALLCONV UpdateLocalRotationMatrix();
-				/** @brief 지역 좌표계 위치 행렬 갱신 */
-				void XM_CALLCONV UpdateLocalTranslationMatrix();
-				/** @brief 지역 좌표계 행렬 갱신 */
-				void XM_CALLCONV UpdateLocalMatrix();
-				/** @brief 지역 좌표계 크기, 회전, 위치 행렬들 갱신 */
-				void UpdateLocalSRTMatrices();
-
-				/** @brief 월드 좌표계 크기 값 갱신 */
-				void XM_CALLCONV UpdateScale();
-				/** @brief 월드 좌표계 회전 값 갱신 */
-				void XM_CALLCONV UpdateRotation();
-				/** @brief 월드 좌표계 위치 값 갱신 */
-				void XM_CALLCONV UpdatePosition();
-
-				/** @brief 월드 좌표계 크기 행렬 갱신 */
-				void XM_CALLCONV UpdateScaleMatrix();
-				/** @brief 월드 좌표계 회전 행렬 갱신 */
-				void XM_CALLCONV UpdateRotationMatrix();
-				/** @brief 월드 좌표계 위치 행렬 갱신 */
-				void XM_CALLCONV UpdateTranslationMatrix();
-				/** @brief 월드 좌표계 행렬 갱신 */
-				void XM_CALLCONV UpdateWorldMatrix();
-				/** @brief 월드 좌표계 크기, 회전, 위치 행렬들 갱신 */
-				void UpdateWorldSRTMatrices();
-
-				/** @brief 지역 좌표계 크기를 월드 좌표계 크기로 갱신 */
-				void UpdateLocalToWorldScale();
-				/** @brief 지역 좌표계 회전을 월드 좌표계 회전으로 갱신 */
-				void UpdateLocalToWorldRotation();
-				/** @brief 지역 좌표계 위치를 월드 좌표계 위치로 갱신 */
-				void UpdateLocalToWorldPosition();
-
-				/** @brief 월드 좌표계 크기를 지역 좌표계 크기로 갱신 */
-				void UpdateWorldToLocalScale();
-				/** @brief 월드 좌표계 회전을 지역 좌표계 회전으로 갱신 */
-				void UpdateWorldToLocalRotation();
-				/** @brief 월드 좌표계 위치를 지역 좌표계 위치로 갱신 */
-				void UpdateWorldToLocalPosition();
-
-				/** @brief 지역 좌표계로 월드 좌표계 갱신 */
-				void XM_CALLCONV UpdateWorldFromLocal();
-				/** @brief 월드 좌표계로 지역 좌표계 갱신 */
-				void XM_CALLCONV UpdateLocalFromWorld();
-				/** @brief 지역 좌표계 갱신 */
-				void XM_CALLCONV UpdateLocalTransform();
-				/** @brief 월드 좌표계 갱신 */
-				void XM_CALLCONV UpdateWorldTransform();
-
-				/** @brief 부모 트랜스폼에 의한 지역 좌표계 크기 갱신 */
-				void UpdateLocalScaleFromParent();
-				/** @brief 부모 트랜스폼에 의한 지역 좌표계 회전 갱신 */
-				void UpdateLocalRotationFromParent();
-				/** @brief 부모 트랜스폼에 의한 지역 좌표계 위치 갱신 */
-				void UpdateLocalPositionFromParent();
-				/** @brief 부모 트랜스폼에 의한 지역 좌표계 행렬 갱신 */
-				void XM_CALLCONV UpdateLocalMatrixFromParent();
-
-				/** @brief 부모 트랜스폼에 의한 월드 좌표계 크기 갱신 */
-				void UpdateScaleFromParent();
-				/** @brief 부모 트랜스폼에 의한 월드 좌표계 회전 갱신 */
-				void UpdateRotationFromParent();
-				/** @brief 부모 트랜스폼에 의한 월드 좌표계 위치 갱신 */
-				void UpdatePositionFromParent();
-				/** @brief 부모 트랜스폼에 의한 월드 좌표계 행렬 갱신 */
-				void XM_CALLCONV UpdateWorldMatrixFromParent();
-
-			private: // ==== [트랜스폼 갱신 비트 설정] ====
-				/** @brief 자식 트랜스폼 월드 좌표계 크기 갱신 비트 설정 */
-				void ChildScaleUpdateBitSet();
-				/** @brief 자식 트랜스폼 월드 좌표계 회전 갱신 비트 설정 */
-				void ChildRotationUpdateBitSet();
-				/** @brief 자식 트랜스폼 월드 좌표계 위치 갱신 비트 설정 */
-				void ChildPositionUpdateBitSet();
-
-				/**
-				 * @brief 지역 좌표계 크기 갱신 비트 설정
-				 * @details
-				 * 지역 좌표계 크기 갱신시
-				 * 현재 트랜스폼과 자식 트랜스폼들의 갱신 비트 설정
-				 */
-				void LocalScaleUpdateBitSet();
-				/**
-				 * @brief 지역 좌표계 회전 갱신 비트 설정
-				 * @details
-				 * 지역 좌표계 회전 갱신시
-				 * 현재 트랜스폼과 자식 트랜스폼들의 갱신 비트 설정
-				 */
-				void LocalRotationUpdateBitSet();
-				/**
-				 * @brief 지역 좌표계 위치 갱신 비트 설정
-				 * @details
-				 * 지역 좌표계 위치 갱신시
-				 * 현재 트랜스폼과 자식 트랜스폼들의 갱신 비트 설정
-				 */
-				void LocalPositionUpdateBitSet();
-
-				/**
-				 * @brief 월드 좌표계 크기 갱신 비트 설정
-				 * @details
-				 * 월드 좌표계 크기 갱신시
-				 * 현재 트랜스폼과 자식 트랜스폼들의 갱신 비트 설정
-				 */
-				void ScaleUpdateBitSet();
-				/**
-				 * @brief 월드 좌표계 회전 갱신 비트 설정
-				 * @details
-				 * 월드 좌표계 회전 갱신시
-				 * 현재 트랜스폼과 자식 트랜스폼들의 갱신 비트 설정
-				 */
-				void RotationUpdateBitSet();
-				/**
-				 * @brief 월드 좌표계 위치 갱신 비트 설정
-				 * @details
-				 * 월드 좌표계 위치 갱신시
-				 * 현재 트랜스폼과 자식 트랜스폼들의 갱신 비트 설정
-				 */
-				void PositionUpdateBitSet();
-
-			private: // ==== [월드 및 지역 좌표계 수치 계산] ====
-				/**
-				 * @brief 지역 좌표계 크기 벡터 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 
-				 * @return 계산된 지역 좌표계 크기 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeLocalScaleVector();
-				/**
-				 * @brief 지역 좌표계 회전 벡터 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 
-				 * @return 계산된 지역 좌표계 회전 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeLocalRotationVector();
-				/**
-				 * @brief 지역 좌표계 위치 벡터 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 
-				 * @return 계산된 지역 좌표계 위치 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeLocalPositionVector();
-				/**
-				 * @brief 역 위치 변환 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 부모 트랜스폼의 크기, 회전, 위치를 역순으로 계산하여
-				 * 역 위치로 변환함
-				 * @param pointVector : 변환할 위치 벡터
-				 * @return 변환된 역 위치 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeInverseTransformPositionVector(DirectX::FXMVECTOR positionVector);
-
-				/**
-				 * @brief 월드 좌표계 크기(손실) 벡터 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 월드 좌표계 역 회전 값 행렬과 월드 좌표계 회전 * 크기 행렬을 곱하여
-				 * 크기(손실) 행렬을 구한 다음 벡터 값으로 변환
-				 * @return 계산된 월드 좌표계 크기(손실) 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeLossyScaleVector();
-				/**
-				 * @brief 월드 좌표계 회전 벡터 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 부모 트랜스폼의 지역 좌표계 회전 값을 통해
-				 * 월드 좌표계 회전 벡터를 구함
-				 * @return 계산된 월드 좌표계 회전 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeWorldRotationVector();
-				/**
-				 * @brief 월드 좌표계 위치 벡터 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 부모 트랜스폼의 지역 좌표계 크기, 회전, 위치 값을 통해
-				 * 월드 좌표계 위치 벡터를 구함
-				 * @return 계산된 월드 좌표계 위치 벡터
-				 */
-				DirectX::XMVECTOR XM_CALLCONV ComputeWorldPositionVector();
-				/**
-				 * @brief 월드 좌표계 크기 * 회전 행렬 계산
-				 * @date 2024-10-06
-				 * @details
-				 * 부모 트랜스폼의 크기 * 회전 행렬을 곱셈 누적하여
-				 * 뒤틀린(Skew) 크기 행렬을 구함
-				 * @return 계산된 월드 좌표계 크기 * 회전 행렬
-				 */
-				DirectX::XMMATRIX XM_CALLCONV ComputeWorldScaleRotationMatrix();
+			private:
+				void MarkChanged(SetBits source);
+				void InvalidateWorld(DirtyBit changes);
+				void Refresh() const;
+				void ResolveRotation() const;
+				void ResolveScale() const;
+				void ResolvePosition() const;
+				void UpdateLocalMatrices() const;
+				void UpdateWorldMatrices() const;
 			};
 		} // Component
 	} // GameObject
-} // Game
-
+} // Engine

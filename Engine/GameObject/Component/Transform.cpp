@@ -1,4 +1,6 @@
 #include "Transform.h"
+#include <cmath>
+#include <limits>
 #include "CommonUtility/Utility/DirectXMathExtend.h"
 #include "Engine/Config/EngineConfig.h"
 #include "Engine/GameObject/GameObject.h"
@@ -9,6 +11,26 @@ namespace Engine
 	{
 		namespace Component
 		{
+			namespace
+			{
+				// 길이가 0인 쿼터니언은 항등 회전으로 처리한다.
+				DirectX::XMVECTOR XM_CALLCONV NormalizeRotation(DirectX::FXMVECTOR value)
+				{
+					const float lengthSquared = DirectX::XMVectorGetX(DirectX::XMQuaternionLengthSq(value));
+					if (!std::isfinite(lengthSquared) || lengthSquared <= (std::numeric_limits<float>::min)())
+					{
+						return DirectX::XMQuaternionIdentity();
+					}
+
+					return DirectX::XMQuaternionNormalize(value);
+				}
+
+				float XM_CALLCONV RotationDegrees(DirectX::FXMVECTOR rotation)
+				{
+					return CommonUtility::DirectXMathExtend::ToEulerAngle(rotation).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
+				}
+			}
+
 			Transform::Transform(GameObject* gameObject) : Component(gameObject),
 				parent(nullptr), updateBits(UpdateBits::UPDATE_NONE), setBits(SetBits::SET_NONE), isUpdated(false),
 				localScale(1.0f, 1.0f), localRotation(0.0f, 0.0f, 0.0f, 1.0f), localRotationEuler(0.0f), localPosition(0.0f, 0.0f),
@@ -21,7 +43,7 @@ namespace Engine
 				DirectX::XMStoreFloat4x4(&localTranslationMatrix, DirectX::XMMatrixIdentity());
 
 				// 월드 좌표계 행렬 초기화
-				float worldRatio = EngineConfig::Instance()->WorldRatio();
+				const float worldRatio = EngineConfig::Instance()->WorldRatio();
 				DirectX::XMStoreFloat4x4(&scaleMatrix, DirectX::XMMatrixScaling(worldRatio, worldRatio, 1.0f)); // 월드 크기 행렬은 값이 월드 비율이 곱해진 값으로 존재
 				DirectX::XMStoreFloat4x4(&rotationMatrix, DirectX::XMMatrixIdentity());
 				DirectX::XMStoreFloat4x4(&translationMatrix, DirectX::XMMatrixIdentity()); // 월드 위치 행렬도 크기 행렬과 마찬가지지만 처음 위치는 0이므로 기본 값으로 초기화
@@ -39,519 +61,393 @@ namespace Engine
 
 			void Transform::Release()
 			{
-				// 부모 존재시
-				if (parent) // parent != nullptr
+				// SetParent가 이 집합에서 자신을 제거하므로 반복자를 보관하지 않는다.
+				while (!childs.empty())
 				{
-					// 부모에서 해당 트랜스폼을 계층 구조에서 제거
-					parent->RemoveChild(this);
-					// 부모 참조 해제
-					parent = nullptr;
+					(*childs.begin())->SetParent(nullptr);
 				}
 
-				// 현재 모든 자식 트랜스폼 제거
-				childs.clear();
+				SetParent(nullptr);
 			}
 
 			void XM_CALLCONV Transform::Update()
 			{
-				// 부모 트랜스폼이 있으면서 갱신이 안되었으면
-				if (parent && !parent->isUpdated) // parent != nullptr && parent->isUpdated == false
-					parent->Update();
+				Refresh();
+				setBits = SET_NONE;
+			}
 
-				// 지역 좌표계 값만 설정되었으면
-				if ((setBits & SetBits::LOCAL_VALUE_SET) && (~setBits & SetBits::WORLD_VALUE_SET))
+			void Transform::Refresh() const
+			{
+				if (updateBits == UPDATE_NONE)
 				{
-					isUpdated = true;
-
-					// 지역 좌표계 크기, 회전, 위치 행렬 갱신
-					UpdateLocalSRTMatrices();
-
-					// 월드 좌표계 갱신
-					UpdateWorldTransform();
+					return;
 				}
-				// 월드 좌표계 값만 설정되었으면
-				else if ((setBits & SetBits::WORLD_VALUE_SET) && (~setBits & SetBits::LOCAL_VALUE_SET))
+
+				// isUpdated는 프레임 중 갱신 이력이다. 같은 프레임의 추가 변경은 비트로 판별한다.
+				if (parent != nullptr)
 				{
-					isUpdated = true;
-
-					// 월드 좌표계 크기, 회전, 위치 행렬 갱신
-					UpdateWorldSRTMatrices();
-
-					// 지역 좌표계 갱신
-					UpdateLocalTransform();
+					parent->Refresh();
 				}
-				// 지역 좌표계와 월드 좌표계 값이 둘다 설정 되었으면
-				else if ((setBits & SetBits::LOCAL_VALUE_SET) && (setBits & SetBits::WORLD_VALUE_SET))
-				{
-					isUpdated = true;
 
-					// 부모 트랜스폼이 존재하는 경우
-					if (parent) // parent != nullptr
+				if (updateBits & ROTATION)
+				{
+					ResolveRotation();
+				}
+
+				// 비균일 크기가 적용된 계층에서는 회전에 따라 월드 크기도 달라진다.
+				if (updateBits & SCALE)
+				{
+					ResolveScale();
+				}
+
+				if (updateBits & POSITION)
+				{
+					ResolvePosition();
+				}
+
+				if (updateBits & LOCAL_MATRIX)
+				{
+					UpdateLocalMatrices();
+				}
+
+				if (updateBits & WORLD_MATRIX)
+				{
+					UpdateWorldMatrices();
+				}
+
+				updateBits = UPDATE_NONE;
+				isUpdated = true;
+			}
+
+			void Transform::MarkChanged(SetBits source)
+			{
+				DirtyBit changes;
+				switch (source)
+				{
+				case RECENT_LOCAL_SCALE_VALUE_UPDATED:
+				case RECENT_SCALE_VALUE_UPDATED:
+					setBits &= ~(RECENT_LOCAL_SCALE_VALUE_UPDATED | RECENT_SCALE_VALUE_UPDATED);
+					updateBits |= LOCAL_SCALE_MATRIX;
+					changes = SCALE_DIRTY;
+					break;
+
+				case RECENT_LOCAL_ROTATION_VALUE_UPDATED:
+				case RECENT_ROTATION_VALUE_UPDATED:
+					setBits &= ~(RECENT_LOCAL_ROTATION_VALUE_UPDATED | RECENT_ROTATION_VALUE_UPDATED);
+					updateBits |= LOCAL_ROTATION_MATRIX;
+					changes = ROTATION_DIRTY;
+					if (parent != nullptr)
 					{
-						// 지역 좌표계 크기 값이 최근에 갱신되었으면
-						if (setBits & SetBits::RECENT_LOCAL_SCALE_VALUE_UPDATED)
-						{
-							// 월드 좌표계 크기 갱신
-							UpdateScale();
-							// 월드 좌표계 크기 행렬 갱신
-							UpdateScaleMatrix();
-						}
-						// 월드 좌표계 크기 값이 최근에 갱신되었으면
-						else if (setBits & SetBits::RECENT_SCALE_VALUE_UPDATED)
-						{
-							// 지역 좌표계 크기 갱신
-							UpdateLocalScale();
-						}
-
-						// 지역 좌표계 회전 값이 최근에 갱신되었으면
-						if (setBits & SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED)
-						{
-							// 월드 좌표계 회전 갱신
-							UpdateRotation();
-							// 월드 좌표계 회전 행렬 갱신
-							UpdateRotationMatrix();
-						}
-						// 월드 좌표계 회전 값이 최근에 갱신되었으면
-						else if (setBits & SetBits::RECENT_ROTATION_VALUE_UPDATED)
-						{
-							// 지역 좌표계 회전 갱신
-							UpdateLocalRotation();
-						}
-
-						// 지역 좌표계 위치 값이 최근에 갱신되었으면
-						if (setBits & SetBits::RECENT_LOCAL_POSITION_VALUE_UPDATED)
-						{
-							// 월드 좌표계 위치 갱신
-							UpdatePosition();
-							// 월드 좌표계 위치 행렬 갱신
-							UpdateTranslationMatrix();
-						}
-						// 월드 좌표계 위치 값이 최근에 갱신되었으면
-						else if (setBits & SetBits::RECENT_POSITION_VALUE_UPDATED)
-						{
-							// 지역 좌표계 위치 갱신
-							UpdateLocalPosition();
-						}
-
-						// 행렬 갱신은 지역 좌표계 -> 월드 좌표계 순서로(월드 좌표계 -> 지역 좌표계 순서면 역 행렬 연산이 필요)
-						UpdateLocalSRTMatrices();
-
-						// 부모 트랜스폼에의한 월드 행렬 갱신
-						UpdateWorldMatrixFromParent();
+						changes |= SCALE_DIRTY;
 					}
-					// 부모 트랜스폼이 존재하지 않는 경우
-					else
-					{
-						// 지역 좌표계 크기 값이 최근에 갱신되었으면
-						if (setBits & SetBits::RECENT_LOCAL_SCALE_VALUE_UPDATED)
-						{
-							// 월드 좌표계 크기 갱신
-							UpdateWorldToLocalScale();
-							// 월드 좌표계 크기 행렬 갱신
-							UpdateScaleMatrix();
-						}
-						// 월드 좌표계 크기 값이 최근에 갱신되었으면
-						else if (setBits & SetBits::RECENT_SCALE_VALUE_UPDATED)
-						{
-							// 지역 좌표계 크기 갱신
-							UpdateLocalToWorldScale();
-						}
+					break;
 
-						// 지역 좌표계 회전 값이 최근에 갱신되었으면
-						if (setBits & SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED)
-						{
-							// 월드 좌표계 회전 갱신
-							UpdateWorldToLocalRotation();
-							// 월드 좌표계 회전 행렬 갱신
-							UpdateRotationMatrix();
-						}
-						// 월드 좌표계 회전 값이 최근에 갱신되었으면
-						else if (setBits & SetBits::RECENT_ROTATION_VALUE_UPDATED)
-						{
-							// 지역 좌표계 회전 갱신
-							UpdateLocalToWorldRotation();
-						}
+				case RECENT_LOCAL_POSITION_VALUE_UPDATED:
+				case RECENT_POSITION_VALUE_UPDATED:
+					setBits &= ~(RECENT_LOCAL_POSITION_VALUE_UPDATED | RECENT_POSITION_VALUE_UPDATED);
+					updateBits |= LOCAL_TRANSLATION_MATRIX;
+					changes = POSITION_DIRTY;
+					break;
 
-						// 지역 좌표계 위치 값이 최근에 갱신되었으면
-						if (setBits & SetBits::RECENT_LOCAL_POSITION_VALUE_UPDATED)
-						{
-							// 월드 좌표계 위치 갱신
-							UpdateWorldToLocalPosition();
-							// 월드 좌표계 위치 행렬 갱신
-							UpdateTranslationMatrix();
-						}
-						// 월드 좌표계 위치 값이 최근에 갱신되었으면
-						else if (setBits & SetBits::RECENT_POSITION_VALUE_UPDATED)
-						{
-							// 지역 좌표계 위치 갱신
-							UpdateLocalToWorldPosition();
-						}
-
-						// 지역 좌표계 행렬 갱신
-						UpdateLocalSRTMatrices();
-
-						// 월드 좌표계 행렬 갱신
-						UpdateWorldMatrix();
-					}
+				default:
+					return;
 				}
-				// 지역 좌표계, 월드 좌표계 둘 다 설정이 된적 없으면 월드 좌표계 갱신 체크
-				else if (updateBits & UpdateBits::WORLD_MATRIX)
+
+				setBits |= source;
+				updateBits |= LOCAL_MATRIX;
+				InvalidateWorld(changes);
+			}
+
+			void Transform::InvalidateWorld(DirtyBit changes)
+			{
+				// 같은 변경을 여러 번 기록해도 이미 표시된 하위 트리는 다시 순회하지 않는다.
+				if ((updateBits & changes) == changes)
 				{
-					isUpdated = true;
-
-					// 월드 좌표계 갱신
-					UpdateWorldTransform();
+					return;
 				}
 
-				// 트랜스폼 설정 비트 전체 초기화
-				setBits = SetBits::SET_NONE;
+				updateBits |= changes;
+
+				// 부모의 회전과 크기는 자식의 위치에도 영향을 준다.
+				DirtyBit childChanges = changes | POSITION_DIRTY;
+				if (changes & ROTATION)
+				{
+					childChanges |= SCALE_DIRTY;
+				}
+
+				for (Transform* child : childs)
+				{
+					child->InvalidateWorld(childChanges);
+				}
 			}
 
 			void Transform::AddChild(Transform* child)
 			{
-				childs.insert(child);
+				if (child != nullptr)
+				{
+					child->SetParent(this);
+				}
 			}
 
 			void Transform::RemoveChild(Transform* child)
 			{
-				// 제거할 자식 탐색
-				ChildTransforms::const_iterator constIterator = childs.find(child);
-				if (constIterator != childs.end())
-					childs.erase(constIterator);
+				if (child != nullptr && child->parent == this)
+				{
+					child->SetParent(nullptr);
+				}
 			}
 
 			void Transform::UpdateChilds()
 			{
-				// 월드 좌표계 행렬
-				// 월드 좌표계 크기 행렬, 월드 좌표계 크기
-				// 월드 좌표계 회전 행렬, 월드 좌표계 회전
-				// 월드 좌표계 위치 행렬, 월드 좌표계 위치
 				for (Transform* child : childs)
 				{
-					// 갱신 비트 설정
-					child->updateBits |= UpdateBits::WORLD_MATRIX
-						| UpdateBits::SCALE_MATRIX | UpdateBits::SCALE
-						| UpdateBits::ROTATION_MATRIX | UpdateBits::ROTATION
-						| UpdateBits::TRANSLATION_MATRIX | UpdateBits::POSITION;
-
-					// 자식 게임 오브젝트의 부모 게임 오브젝트 활성화 여부 설정
-					child->GetGameObject()->SetParentActive(owner->IsActive());
-
-					child->UpdateChilds(); // 재귀
+					child->InvalidateWorld(ALL_WORLD_DIRTY);
 				}
+
+				ParentActiveUpdateChilds(owner == nullptr || owner->IsActive());
 			}
 
 			void Transform::ParentActiveUpdateChilds(bool isActive)
 			{
 				for (Transform* child : childs)
 				{
-					// 자식 게임 오브젝트의 부모 게임 오브젝트 활성화 여부 설정
-					child->GetGameObject()->SetParentActive(isActive);
+					GameObject* childOwner = child->GetGameObject();
+					if (childOwner != nullptr)
+					{
+						childOwner->SetParentActive(isActive);
+					}
 
-					child->ParentActiveUpdateChilds(isActive); // 재귀
+					// 중간 부모가 비활성 상태라면 그 아래의 자식도 비활성 상태를 유지한다.
+					child->ParentActiveUpdateChilds(childOwner != nullptr ? childOwner->IsActive() : isActive);
 				}
 			}
 
-			void Transform::AdjustLocalScale(const DirectX::XMFLOAT2& localScaleValue)
+			void Transform::AdjustLocalScale(const DirectX::XMFLOAT2& delta)
 			{
-				SetLocalScale(DirectX::XMFLOAT2(localScale.x + localScaleValue.x, localScale.y + localScaleValue.y));
+				AdjustLocalScale(DirectX::XMLoadFloat2(&delta));
 			}
 
-			void XM_CALLCONV Transform::AdjustLocalScale(DirectX::FXMVECTOR localScaleVector)
+			void XM_CALLCONV Transform::AdjustLocalScale(DirectX::FXMVECTOR delta)
 			{
-				SetLocalScale(DirectX::XMLoadFloat2(&localScale) + localScaleVector);
+				SetLocalScale(GetLocalScaleVector() + delta);
 			}
 
-			void Transform::AdjustLocalRotationEuler(float localRotationValue)
+			void Transform::AdjustLocalRotationEuler(float degrees)
 			{
-				SetLocalRotationEuler(localRotationEuler + localRotationValue);
+				SetLocalRotationEuler(GetLocalRotationEuler() + degrees);
 			}
 
-			void XM_CALLCONV Transform::AdjustLocalRotationEuler(DirectX::FXMVECTOR localRotationVector)
+			void XM_CALLCONV Transform::AdjustLocalRotationEuler(DirectX::FXMVECTOR degrees)
 			{
-				SetLocalRotationEuler(DirectX::XMLoadFloat(&localRotationEuler) + localRotationVector);
+				AdjustLocalRotationEuler(DirectX::XMVectorGetZ(degrees));
 			}
 
-			void XM_CALLCONV Transform::AdjustLocalRotationQuaternion(const DirectX::XMFLOAT4 localQuaternionValue)
+			void XM_CALLCONV Transform::AdjustLocalRotationQuaternion(const DirectX::XMFLOAT4 value)
 			{
-				SetLocalRotationQuaternion(DirectX::XMQuaternionMultiply(DirectX::XMLoadFloat4(&localRotation), DirectX::XMLoadFloat4(&localQuaternionValue)));
+				AdjustLocalRotationQuaternion(DirectX::XMLoadFloat4(&value));
 			}
 
-			void XM_CALLCONV Transform::AdjustLocalRotationQuaternion(DirectX::FXMVECTOR localQuaternionVector)
+			void XM_CALLCONV Transform::AdjustLocalRotationQuaternion(DirectX::FXMVECTOR value)
 			{
-				SetLocalRotationQuaternion(DirectX::XMQuaternionMultiply(DirectX::XMLoadFloat4(&localRotation), localQuaternionVector));
+				SetLocalRotationQuaternion(DirectX::XMQuaternionMultiply(GetLocalRotationVectorQuaternion(), value));
 			}
 
-			void Transform::AdjustLocalPosition(const DirectX::XMFLOAT2& localPositionValue)
+			void Transform::AdjustLocalPosition(const DirectX::XMFLOAT2& delta)
 			{
-				SetLocalPosition(DirectX::XMFLOAT2(localPosition.x + localPositionValue.x, localPosition.y + localPositionValue.y));
+				AdjustLocalPosition(DirectX::XMLoadFloat2(&delta));
 			}
 
-			void XM_CALLCONV Transform::AdjustLocalPosition(DirectX::FXMVECTOR localPositionVector)
+			void XM_CALLCONV Transform::AdjustLocalPosition(DirectX::FXMVECTOR delta)
 			{
-				SetLocalPosition(DirectX::XMLoadFloat2(&localPosition) + localPositionVector);
+				SetLocalPosition(GetLocalPositionVector() + delta);
 			}
 
-			void Transform::AdjustScale(const DirectX::XMFLOAT2& scaleValue)
+			void Transform::AdjustScale(const DirectX::XMFLOAT2& delta)
 			{
-				SetScale(DirectX::XMFLOAT2(scale.x + scaleValue.x, scale.y + scaleValue.y));
+				AdjustScale(DirectX::XMLoadFloat2(&delta));
 			}
 
-			void XM_CALLCONV Transform::AdjustScale(DirectX::FXMVECTOR scaleVector)
+			void XM_CALLCONV Transform::AdjustScale(DirectX::FXMVECTOR delta)
 			{
-				SetScale(DirectX::XMLoadFloat2(&scale) + scaleVector);
+				SetScale(GetScaleVector() + delta);
 			}
 
-			void Transform::AdjustRotationEuler(float rotationValue)
+			void Transform::AdjustRotationEuler(float degrees)
 			{
-				SetRotationEuler(rotationEuler + rotationValue);
+				SetRotationEuler(GetRotationEuler() + degrees);
 			}
 
-			void XM_CALLCONV Transform::AdjustRotationEuler(DirectX::FXMVECTOR rotationVector)
+			void XM_CALLCONV Transform::AdjustRotationEuler(DirectX::FXMVECTOR degrees)
 			{
-				SetRotationEuler(DirectX::XMLoadFloat(&rotationEuler) + rotationVector);
+				AdjustRotationEuler(DirectX::XMVectorGetZ(degrees));
 			}
 
-			void XM_CALLCONV Transform::AdjustRotationQuaternion(const DirectX::XMFLOAT4& quaternionValue)
+			void Transform::AdjustRotationQuaternion(const DirectX::XMFLOAT4& value)
 			{
-				SetRotationQuaternion(DirectX::XMQuaternionMultiply(DirectX::XMLoadFloat4(&rotation), DirectX::XMLoadFloat4(&quaternionValue)));
+				AdjustRotationQuaternion(DirectX::XMLoadFloat4(&value));
 			}
 
-			void XM_CALLCONV Transform::AdjustRotationQuaternion(DirectX::FXMVECTOR quaternionVector)
+			void XM_CALLCONV Transform::AdjustRotationQuaternion(DirectX::FXMVECTOR value)
 			{
-				SetRotationQuaternion(DirectX::XMQuaternionMultiply(DirectX::XMLoadFloat4(&rotation), quaternionVector));
+				SetRotationQuaternion(DirectX::XMQuaternionMultiply(GetRotationVectorQuaternion(), value));
 			}
 
-			void Transform::AdjustPosition(const DirectX::XMFLOAT2& positionValue)
+			void Transform::AdjustPosition(const DirectX::XMFLOAT2& delta)
 			{
-				SetPosition(DirectX::XMFLOAT2(position.x + positionValue.x, position.y + positionValue.y));
+				AdjustPosition(DirectX::XMLoadFloat2(&delta));
 			}
 
-			void XM_CALLCONV Transform::AdjustPosition(DirectX::FXMVECTOR positionVector)
+			void XM_CALLCONV Transform::AdjustPosition(DirectX::FXMVECTOR delta)
 			{
-				SetPosition(DirectX::XMLoadFloat2(&position) + positionVector);
+				SetPosition(GetPositionVector() + delta);
 			}
 
-			void Transform::SetActive(bool isActive)
+			void Transform::SetActive(bool)
 			{
-				this->isActive = true;
+				// 트랜스폼 자체는 항상 활성화한다. 계층 활성화는 GameObject에서 관리한다.
+				isActive = true;
 			}
 
-			void Transform::SetParent(Transform* parent)
+			void Transform::SetParent(Transform* newParent)
 			{
-				// 현재 부모가 있고 현재 부모가 변경할 부모가 아니면
-				if (this->parent && this->parent != parent) // this->parent != nullptr && ...
-					this->parent->RemoveChild(this);
-
-				// 변경할 부모가 있으면
-				if (parent) // parent != nullptr
+				if (parent == newParent)
 				{
-					// 변경할 부모 계층에 현재 트랜스폼 추가
-					parent->AddChild(this);
-					// 현재 게임 오브젝트의 부모 게임 오브젝트 활성화 여부 설정
-					owner->SetParentActive(parent->GetGameObject()->IsActive());
+					return;
 				}
-				else
+
+				for (Transform* ancestor = newParent; ancestor != nullptr; ancestor = ancestor->parent)
 				{
-					// 현재 게임 오브젝트의 부모 게임 오브젝트가 없으므로 True
-					owner->SetParentActive(true);
+					if (ancestor == this)
+					{
+						return;
+					}
 				}
 
-				// 부모 참조 변경
-				this->parent = parent;
+				// 부모 교체 직전의 월드 입력도 기존 부모 기준의 로컬 값으로 확정한다.
+				if (setBits & WORLD_VALUE_SET)
+				{
+					Refresh();
+				}
 
-				// 월드 좌표계 전체 갱신 비트 설정
-				updateBits |= UpdateBits::WORLD_MATRIX
-					| UpdateBits::SCALE_MATRIX | UpdateBits::SCALE
-					| UpdateBits::ROTATION_MATRIX | UpdateBits::ROTATION
-					| UpdateBits::TRANSLATION_MATRIX | UpdateBits::POSITION;
+				if (newParent != nullptr)
+				{
+					newParent->childs.insert(this);
+				}
 
-				// 자식 트랜스폼 갱신
-				UpdateChilds();
+				if (parent != nullptr)
+				{
+					parent->childs.erase(this);
+				}
+
+				parent = newParent;
+				setBits = SET_NONE;
+				InvalidateWorld(ALL_WORLD_DIRTY);
+
+				const bool parentActive = parent == nullptr || parent->owner == nullptr || parent->owner->IsActive();
+				if (owner != nullptr)
+				{
+					owner->SetParentActive(parentActive);
+				}
+
+				ParentActiveUpdateChilds(owner != nullptr ? owner->IsActive() : parentActive);
 			}
 
-			void Transform::SetLocalScale(const DirectX::XMFLOAT2& localScaleValue)
+			void Transform::SetLocalScale(const DirectX::XMFLOAT2& value)
 			{
-				localScale = localScaleValue;
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_SCALE_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_SCALE_VALUE_UPDATED;
-				UpdateScaleFromParent();
-
-				LocalScaleUpdateBitSet();
+				localScale = value;
+				MarkChanged(RECENT_LOCAL_SCALE_VALUE_UPDATED);
 			}
 
-			void XM_CALLCONV Transform::SetLocalScale(DirectX::FXMVECTOR localScaleVector)
+			void XM_CALLCONV Transform::SetLocalScale(DirectX::FXMVECTOR value)
 			{
-				DirectX::XMStoreFloat2(&localScale, localScaleVector);
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_SCALE_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_SCALE_VALUE_UPDATED;
-				UpdateScaleFromParent();
-
-				LocalScaleUpdateBitSet();
+				DirectX::XMStoreFloat2(&localScale, value);
+				MarkChanged(RECENT_LOCAL_SCALE_VALUE_UPDATED);
 			}
 
-			void Transform::SetLocalRotationEuler(float localRotationValue)
+			void Transform::SetLocalRotationEuler(float degrees)
 			{
-				localRotationEuler = localRotationValue;
-				localRotation = CommonUtility::DirectXMathExtend::ToQuarternion(DirectX::XMFLOAT3(0.0f, 0.0f, localRotationValue * CommonUtility::DirectXMathExtend::XM_DEG2RAD));
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				UpdateRotationFromParent();
-
-				LocalRotationUpdateBitSet();
+				localRotationEuler = degrees;
+				localRotation = CommonUtility::DirectXMathExtend::ToQuarternion(DirectX::XMFLOAT3(0.0f, 0.0f, DirectX::XMConvertToRadians(degrees)));
+				MarkChanged(RECENT_LOCAL_ROTATION_VALUE_UPDATED);
 			}
 
-			void XM_CALLCONV Transform::SetLocalRotationEuler(DirectX::FXMVECTOR localRotationVector)
+			void XM_CALLCONV Transform::SetLocalRotationEuler(DirectX::FXMVECTOR degrees)
 			{
-				localRotationEuler = DirectX::XMVectorGetZ(localRotationVector);
-				localRotation = CommonUtility::DirectXMathExtend::ToQuarternion(localRotationVector * CommonUtility::DirectXMathExtend::XM_DEG2RAD);
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				UpdateRotationFromParent();
-
-				LocalRotationUpdateBitSet();
+				SetLocalRotationEuler(DirectX::XMVectorGetZ(degrees));
 			}
 
-			void Transform::SetLocalRotationQuaternion(const DirectX::XMFLOAT4& localQuaternionValue)
+			void Transform::SetLocalRotationQuaternion(const DirectX::XMFLOAT4& value)
 			{
-				localRotation = localQuaternionValue;
-				localRotationEuler = CommonUtility::DirectXMathExtend::ToEulerAngle(localQuaternionValue).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				UpdateRotationFromParent();
-
-				LocalRotationUpdateBitSet();
+				SetLocalRotationQuaternion(DirectX::XMLoadFloat4(&value));
 			}
 
-			void XM_CALLCONV Transform::SetLocalRotationQuaternion(DirectX::FXMVECTOR localQuaternionVector)
+			void XM_CALLCONV Transform::SetLocalRotationQuaternion(DirectX::FXMVECTOR value)
 			{
-				DirectX::XMStoreFloat4(&localRotation, localQuaternionVector);
-				localRotationEuler = DirectX::XMVectorGetZ(CommonUtility::DirectXMathExtend::ToEulerAngleVector(localQuaternionVector)) * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				UpdateRotationFromParent();
-
-				LocalRotationUpdateBitSet();
+				const DirectX::XMVECTOR normalized = NormalizeRotation(value);
+				DirectX::XMStoreFloat4(&localRotation, normalized);
+				localRotationEuler = RotationDegrees(normalized);
+				MarkChanged(RECENT_LOCAL_ROTATION_VALUE_UPDATED);
 			}
 
-			void Transform::SetLocalPosition(const DirectX::XMFLOAT2& localPositionValue)
+			void Transform::SetLocalPosition(const DirectX::XMFLOAT2& value)
 			{
-				localPosition = localPositionValue;
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_POSITION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_POSITION_VALUE_UPDATED;
-				UpdatePositionFromParent();
-
-				LocalPositionUpdateBitSet();
+				localPosition = value;
+				MarkChanged(RECENT_LOCAL_POSITION_VALUE_UPDATED);
 			}
 
-			void XM_CALLCONV Transform::SetLocalPosition(DirectX::FXMVECTOR localPositionVector)
+			void XM_CALLCONV Transform::SetLocalPosition(DirectX::FXMVECTOR value)
 			{
-				DirectX::XMStoreFloat2(&localPosition, localPositionVector);
-
-				setBits |= SetBits::LOCAL_VALUE_SET | SetBits::RECENT_LOCAL_POSITION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_POSITION_VALUE_UPDATED;
-				UpdatePositionFromParent();
-
-				LocalPositionUpdateBitSet();
+				DirectX::XMStoreFloat2(&localPosition, value);
+				MarkChanged(RECENT_LOCAL_POSITION_VALUE_UPDATED);
 			}
 
-			void Transform::SetScale(const DirectX::XMFLOAT2& scaleValue)
+			void Transform::SetScale(const DirectX::XMFLOAT2& value)
 			{
-				scale = scaleValue;
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_SCALE_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_SCALE_VALUE_UPDATED;
-				UpdateLocalScaleFromParent();
-
-				ScaleUpdateBitSet();
+				scale = value;
+				MarkChanged(RECENT_SCALE_VALUE_UPDATED);
 			}
 
-			void XM_CALLCONV Transform::SetScale(DirectX::FXMVECTOR scaleVector)
+			void XM_CALLCONV Transform::SetScale(DirectX::FXMVECTOR value)
 			{
-				DirectX::XMStoreFloat2(&scale, scaleVector);
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_SCALE_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_SCALE_VALUE_UPDATED;
-				UpdateLocalScaleFromParent();
-
-				ScaleUpdateBitSet();
+				DirectX::XMStoreFloat2(&scale, value);
+				MarkChanged(RECENT_SCALE_VALUE_UPDATED);
 			}
 
-			void Transform::SetRotationEuler(float rotationValue)
+			void Transform::SetRotationEuler(float degrees)
 			{
-				rotationEuler = rotationValue;
-				rotation = CommonUtility::DirectXMathExtend::ToQuarternion(DirectX::XMFLOAT3(0.0f, 0.0f, rotationValue * CommonUtility::DirectXMathExtend::XM_DEG2RAD));
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				UpdateLocalRotationFromParent();
-
-				RotationUpdateBitSet();
+				rotationEuler = degrees;
+				rotation = CommonUtility::DirectXMathExtend::ToQuarternion(DirectX::XMFLOAT3(0.0f, 0.0f, DirectX::XMConvertToRadians(degrees)));
+				MarkChanged(RECENT_ROTATION_VALUE_UPDATED);
 			}
 
-			void XM_CALLCONV Transform::SetRotationEuler(DirectX::FXMVECTOR rotationVector)
+			void XM_CALLCONV Transform::SetRotationEuler(DirectX::FXMVECTOR degrees)
 			{
-				rotationEuler = DirectX::XMVectorGetZ(rotationVector);
-				rotation = CommonUtility::DirectXMathExtend::ToQuarternion(rotationVector * CommonUtility::DirectXMathExtend::XM_DEG2RAD);
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				UpdateLocalRotationFromParent();
-
-				RotationUpdateBitSet();
+				SetRotationEuler(DirectX::XMVectorGetZ(degrees));
 			}
 
-			void Transform::SetRotationQuaternion(const DirectX::XMFLOAT4& quaternionValue)
+			void Transform::SetRotationQuaternion(const DirectX::XMFLOAT4& value)
 			{
-				rotation = quaternionValue;
-				rotationEuler = CommonUtility::DirectXMathExtend::ToEulerAngle(quaternionValue).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				UpdateLocalRotationFromParent();
-
-				RotationUpdateBitSet();
+				SetRotationQuaternion(DirectX::XMLoadFloat4(&value));
 			}
 
-			void XM_CALLCONV Transform::SetRotationQuaternion(DirectX::FXMVECTOR quaternionVector)
+			void XM_CALLCONV Transform::SetRotationQuaternion(DirectX::FXMVECTOR value)
 			{
-				DirectX::XMStoreFloat4(&rotation, quaternionVector);
-				rotationEuler = DirectX::XMVectorGetZ(CommonUtility::DirectXMathExtend::ToEulerAngleVector(quaternionVector)) * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_ROTATION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_ROTATION_VALUE_UPDATED;
-				UpdateLocalRotationFromParent();
-
-				RotationUpdateBitSet();
+				const DirectX::XMVECTOR normalized = NormalizeRotation(value);
+				DirectX::XMStoreFloat4(&rotation, normalized);
+				rotationEuler = RotationDegrees(normalized);
+				MarkChanged(RECENT_ROTATION_VALUE_UPDATED);
 			}
 
-			void Transform::SetPosition(const DirectX::XMFLOAT2& positionValue)
+			void Transform::SetPosition(const DirectX::XMFLOAT2& value)
 			{
-				position = positionValue;
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_POSITION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_POSITION_VALUE_UPDATED;
-				UpdateLocalPositionFromParent();
-
-				PositionUpdateBitSet();
+				position = value;
+				MarkChanged(RECENT_POSITION_VALUE_UPDATED);
 			}
 
-			void XM_CALLCONV Transform::SetPosition(DirectX::FXMVECTOR positionVector)
+			void XM_CALLCONV Transform::SetPosition(DirectX::FXMVECTOR value)
 			{
-				DirectX::XMStoreFloat2(&position, positionVector);
-
-				setBits |= SetBits::WORLD_VALUE_SET | SetBits::RECENT_POSITION_VALUE_UPDATED;
-				setBits &= ~SetBits::RECENT_LOCAL_POSITION_VALUE_UPDATED;
-				UpdateLocalPositionFromParent();
-
-				PositionUpdateBitSet();
+				DirectX::XMStoreFloat2(&position, value);
+				MarkChanged(RECENT_POSITION_VALUE_UPDATED);
 			}
 
 			Transform* Transform::GetParent() const
@@ -566,173 +462,209 @@ namespace Engine
 
 			DirectX::XMFLOAT2 Transform::GetLocalScale()
 			{
-				UpdateLocalScale();
+				if (setBits & RECENT_SCALE_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
 				return localScale;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetLocalScaleVector()
 			{
-				UpdateLocalScale();
+				if (setBits & RECENT_SCALE_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
 				return DirectX::XMLoadFloat2(&localScale);
 			}
 
 			float Transform::GetLocalRotationEuler()
 			{
-				UpdateLocalRotation();
+				if (setBits & RECENT_ROTATION_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
 				return localRotationEuler;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetLocalRotationVectorEuler()
 			{
-				UpdateLocalRotation();
+				if (setBits & RECENT_ROTATION_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
-				return DirectX::XMLoadFloat(&localRotationEuler);
+				return DirectX::XMVectorSet(0.0f, 0.0f, localRotationEuler, 0.0f);
 			}
 
 			DirectX::XMFLOAT4 Transform::GetLocalRotationQuaternion()
 			{
-				UpdateLocalRotation();
+				if (setBits & RECENT_ROTATION_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
 				return localRotation;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetLocalRotationVectorQuaternion()
 			{
-				UpdateLocalRotation();
+				if (setBits & RECENT_ROTATION_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
 				return DirectX::XMLoadFloat4(&localRotation);
 			}
 
 			DirectX::XMFLOAT2 Transform::GetLocalPosition()
 			{
-				UpdateLocalPosition();
+				if (setBits & RECENT_POSITION_VALUE_UPDATED)
+				{
+					Refresh();
+				}
 
 				return localPosition;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetLocalPositionVector()
 			{
-				UpdateLocalPosition();
-				
+				if (setBits & RECENT_POSITION_VALUE_UPDATED)
+				{
+					Refresh();
+				}
+
 				return DirectX::XMLoadFloat2(&localPosition);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetLocalMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&localMatrix);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetLocalScaleMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&localScaleMatrix);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetLocalRotationMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&localRotationMatrix);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetLocalTranslationMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&localTranslationMatrix);
 			}
 
 			DirectX::XMFLOAT2 Transform::GetScale()
 			{
-				UpdateScale();
+				Refresh();
 
 				return scale;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetScaleVector()
 			{
-				UpdateScale();
+				Refresh();
 
 				return DirectX::XMLoadFloat2(&scale);
 			}
 
 			float Transform::GetRotationEuler()
 			{
-				UpdateRotation();
+				Refresh();
 
 				return rotationEuler;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetRotationVectorEuler()
 			{
-				UpdateRotation();
+				Refresh();
 
-				return DirectX::XMLoadFloat(&rotationEuler);
+				return DirectX::XMVectorSet(0.0f, 0.0f, rotationEuler, 0.0f);
 			}
 
 			DirectX::XMFLOAT4 Transform::GetRotationQuaternion()
 			{
-				UpdateRotation();
+				Refresh();
 
 				return rotation;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetRotationVectorQuaternion()
 			{
-				UpdateRotation();
+				Refresh();
 
 				return DirectX::XMLoadFloat4(&rotation);
 			}
 
 			DirectX::XMFLOAT2 Transform::GetPosition()
 			{
-				UpdatePosition();
+				Refresh();
 
 				return position;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetPositionVector()
 			{
-				UpdatePosition();
+				Refresh();
 
 				return DirectX::XMLoadFloat2(&position);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetWorldMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&worldMatrix);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetScaleMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&scaleMatrix);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetRotationMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&rotationMatrix);
 			}
 
 			DirectX::XMMATRIX XM_CALLCONV Transform::GetTranslationMatrix() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat4x4(&translationMatrix);
 			}
 
 			DirectX::XMFLOAT2 Transform::GetUp() const
 			{
+				Refresh();
 				return up;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetUpVector() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat2(&up);
 			}
 
 			DirectX::XMFLOAT2 Transform::GetRight() const
 			{
+				Refresh();
 				return right;
 			}
 
 			DirectX::XMVECTOR XM_CALLCONV Transform::GetRightVector() const
 			{
+				Refresh();
 				return DirectX::XMLoadFloat2(&right);
 			}
 
@@ -746,769 +678,170 @@ namespace Engine
 				isUpdated = false;
 			}
 
-			void XM_CALLCONV Transform::UpdateDirection(DirectX::FXMMATRIX localRotationMatrix)
+			void Transform::ResolveRotation() const
 			{
-				DirectX::XMStoreFloat2(&up, DirectX::XMVector2TransformCoord(CommonUtility::DirectXMathExtend::up, localRotationMatrix));
-				DirectX::XMStoreFloat2(&right, DirectX::XMVector2TransformCoord(CommonUtility::DirectXMathExtend::right, localRotationMatrix));
-			}
-
-			void XM_CALLCONV Transform::UpdateLocalScale()
-			{
-				if (updateBits & UpdateBits::LOCAL_SCALE)
+				if (setBits & RECENT_ROTATION_VALUE_UPDATED)
 				{
-					DirectX::XMStoreFloat2(&localScale, ComputeLocalScaleVector());
-					updateBits &= ~UpdateBits::LOCAL_SCALE;
-				}
-			}
+					if (parent == nullptr)
+					{
+						localRotation = rotation;
+						localRotationEuler = rotationEuler;
+					}
+					else
+					{
+						const DirectX::XMVECTOR inverse = DirectX::XMQuaternionConjugate(DirectX::XMLoadFloat4(&parent->rotation));
+						const DirectX::XMVECTOR value = NormalizeRotation(DirectX::XMQuaternionMultiply(DirectX::XMLoadFloat4(&rotation), inverse));
+						DirectX::XMStoreFloat4(&localRotation, value);
+						localRotationEuler = RotationDegrees(value);
+					}
 
-			void XM_CALLCONV Transform::UpdateLocalRotation()
-			{
-				if (updateBits & UpdateBits::LOCAL_ROTATION)
+					updateBits |= LOCAL_MATRIX | LOCAL_ROTATION_MATRIX;
+				}
+				else if (parent == nullptr)
 				{
-					DirectX::XMStoreFloat4(&localRotation, ComputeLocalRotationVector());
-					localRotationEuler = CommonUtility::DirectXMathExtend::ToEulerAngle(localRotation).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-					updateBits &= ~UpdateBits::LOCAL_ROTATION;
+					rotation = localRotation;
+					rotationEuler = localRotationEuler;
 				}
-			}
-
-			void XM_CALLCONV Transform::UpdateLocalPosition()
-			{
-				if (updateBits & UpdateBits::LOCAL_POSITION)
+				else
 				{
-					DirectX::XMStoreFloat2(&localPosition, ComputeLocalPositionVector());
-					updateBits &= ~UpdateBits::LOCAL_POSITION;
+					const DirectX::XMVECTOR value = NormalizeRotation(DirectX::XMQuaternionMultiply(
+						DirectX::XMLoadFloat4(&localRotation), DirectX::XMLoadFloat4(&parent->rotation)));
+					DirectX::XMStoreFloat4(&rotation, value);
+					rotationEuler = RotationDegrees(value);
 				}
+
+				if (updateBits & LOCAL_ROTATION_MATRIX)
+				{
+					const DirectX::XMMATRIX matrix = DirectX::XMMatrixRotationQuaternion(DirectX::XMLoadFloat4(&localRotation));
+					DirectX::XMStoreFloat4x4(&localRotationMatrix, matrix);
+					DirectX::XMStoreFloat2(&up, DirectX::XMVector2TransformNormal(CommonUtility::DirectXMathExtend::up, matrix));
+					DirectX::XMStoreFloat2(&right, DirectX::XMVector2TransformNormal(CommonUtility::DirectXMathExtend::right, matrix));
+				}
+
+				DirectX::XMStoreFloat4x4(&rotationMatrix, DirectX::XMMatrixRotationQuaternion(DirectX::XMLoadFloat4(&rotation)));
 			}
 
-			void XM_CALLCONV Transform::UpdateLocalScaleMatrix()
+			void Transform::ResolveScale() const
 			{
-				if (updateBits & UpdateBits::LOCAL_SCALE_MATRIX)
+				DirectX::XMFLOAT2 factor(1.0f, 1.0f);
+				if (parent != nullptr)
+				{
+#if NON_UNIFORM_SCALING
+					// 회전된 로컬 축을 월드 회전 축에 투영한다. 전단은 합성 행렬에 그대로 보존한다.
+					const DirectX::XMMATRIX basis = DirectX::XMLoadFloat4x4(&localRotationMatrix) * DirectX::XMLoadFloat4x4(&parent->worldMatrix);
+					const DirectX::XMMATRIX axes = DirectX::XMLoadFloat4x4(&rotationMatrix);
+					const float inverseRatio = EngineConfig::Instance()->InverseWorldRatio();
+					factor.x = DirectX::XMVectorGetX(DirectX::XMVector2Dot(basis.r[0], axes.r[0])) * inverseRatio;
+					factor.y = DirectX::XMVectorGetX(DirectX::XMVector2Dot(basis.r[1], axes.r[1])) * inverseRatio;
+#else
+					factor = parent->scale;
+#endif
+				}
+
+				if (setBits & RECENT_SCALE_VALUE_UPDATED)
+				{
+					// 0으로 축소된 축에서는 직전 로컬 크기를 유지한다.
+					if (std::abs(factor.x) > std::numeric_limits<float>::epsilon())
+					{
+						localScale.x = scale.x / factor.x;
+					}
+
+					if (std::abs(factor.y) > std::numeric_limits<float>::epsilon())
+					{
+						localScale.y = scale.y / factor.y;
+					}
+
+					updateBits |= LOCAL_MATRIX | LOCAL_SCALE_MATRIX;
+				}
+
+				scale = DirectX::XMFLOAT2(localScale.x * factor.x, localScale.y * factor.y);
+				// 조상에서 소실된 축은 하위 회전으로 복원되지 않는다. 행렬식의 반올림 오차와 구분한다.
+				hasCollapsedAxis = localScale.x == 0.0f || localScale.y == 0.0f || (parent != nullptr && parent->hasCollapsedAxis);
+			}
+
+			void Transform::ResolvePosition() const
+			{
+				if (parent == nullptr)
+				{
+					if (setBits & RECENT_POSITION_VALUE_UPDATED)
+					{
+						localPosition = position;
+						updateBits |= LOCAL_MATRIX | LOCAL_TRANSLATION_MATRIX;
+					}
+					else
+					{
+						position = localPosition;
+					}
+
+					return;
+				}
+
+				const DirectX::XMMATRIX parentWorld = DirectX::XMLoadFloat4x4(&parent->worldMatrix);
+				if (setBits & RECENT_POSITION_VALUE_UPDATED)
+				{
+					// 역행렬이 없는 부모에서는 기존 로컬 위치를 유지한다.
+					const float determinant = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(parentWorld));
+					if (!parent->hasCollapsedAxis && std::isfinite(determinant) && std::abs(determinant) > std::numeric_limits<float>::epsilon())
+					{
+						const DirectX::XMVECTOR target = DirectX::XMLoadFloat2(&position) * EngineConfig::Instance()->WorldRatio();
+						const DirectX::XMVECTOR value = DirectX::XMVector2TransformCoord(target, DirectX::XMMatrixInverse(nullptr, parentWorld));
+						if (!DirectX::XMVector2IsNaN(value) && !DirectX::XMVector2IsInfinite(value))
+						{
+							DirectX::XMStoreFloat2(&localPosition, value);
+							updateBits |= LOCAL_MATRIX | LOCAL_TRANSLATION_MATRIX;
+							return;
+						}
+					}
+				}
+
+				const DirectX::XMVECTOR value = DirectX::XMVector2TransformCoord(DirectX::XMLoadFloat2(&localPosition), parentWorld);
+				DirectX::XMStoreFloat2(&position, value * EngineConfig::Instance()->InverseWorldRatio());
+			}
+
+			void Transform::UpdateLocalMatrices() const
+			{
+				if (updateBits & LOCAL_SCALE_MATRIX)
 				{
 					DirectX::XMStoreFloat4x4(&localScaleMatrix, DirectX::XMMatrixScaling(localScale.x, localScale.y, 1.0f));
-					updateBits &= ~UpdateBits::LOCAL_SCALE_MATRIX;
 				}
-			}
 
-			void XM_CALLCONV Transform::UpdateLocalRotationMatrix()
-			{
-				if (updateBits & UpdateBits::LOCAL_ROTATION_MATRIX)
-				{
-					DirectX::XMStoreFloat4x4(&localRotationMatrix, DirectX::XMMatrixRotationQuaternion(DirectX::XMLoadFloat4(&localRotation)));
-					updateBits &= ~UpdateBits::LOCAL_ROTATION_MATRIX;
-				}
-			}
-
-			void XM_CALLCONV Transform::UpdateLocalTranslationMatrix()
-			{
-				if (updateBits & UpdateBits::LOCAL_TRANSLATION_MATRIX)
+				if (updateBits & LOCAL_TRANSLATION_MATRIX)
 				{
 					DirectX::XMStoreFloat4x4(&localTranslationMatrix, DirectX::XMMatrixTranslation(localPosition.x, localPosition.y, 0.0f));
-					updateBits &= ~UpdateBits::LOCAL_TRANSLATION_MATRIX;
 				}
+
+				const DirectX::XMMATRIX matrix = DirectX::XMLoadFloat4x4(&localScaleMatrix)
+					* DirectX::XMLoadFloat4x4(&localRotationMatrix)
+					* DirectX::XMLoadFloat4x4(&localTranslationMatrix);
+				DirectX::XMStoreFloat4x4(&localMatrix, matrix);
 			}
 
-			void XM_CALLCONV Transform::UpdateLocalMatrix()
+			void Transform::UpdateWorldMatrices() const
 			{
-				// 지역 좌표계 행렬 갱신(LocalScaleMatrix * LocalRotationMatrix(Quaternion) * LocalTanslationMatrix)
-				DirectX::XMStoreFloat4x4(&localMatrix, DirectX::XMLoadFloat4x4(&localScaleMatrix) * DirectX::XMLoadFloat4x4(&localRotationMatrix) * DirectX::XMLoadFloat4x4(&localTranslationMatrix));
-				updateBits &= ~UpdateBits::LOCAL_MATRIX;
-			}
-
-			void Transform::UpdateLocalSRTMatrices()
-			{
-				// 지역 좌표계 크기 행렬 갱신
-				UpdateLocalScaleMatrix();
-
-				// 지역 좌표계 회전 행렬 갱신
-				UpdateLocalRotationMatrix();
-
-				// 지역 좌표계 위치 행렬 갱신
-				UpdateLocalTranslationMatrix();
-
-				// 지역 좌표계 행렬 갱신
-				UpdateLocalMatrix();
-			}
-
-			void XM_CALLCONV Transform::UpdateScale()
-			{
-				if (updateBits & UpdateBits::SCALE)
+				const float worldRatio = EngineConfig::Instance()->WorldRatio();
+				if (updateBits & SCALE_MATRIX)
 				{
-					DirectX::XMStoreFloat2(&scale, ComputeLossyScaleVector());
-					updateBits &= ~UpdateBits::SCALE;
-				}
-			}
-
-			void XM_CALLCONV Transform::UpdateRotation()
-			{
-				if (updateBits & UpdateBits::ROTATION)
-				{
-					DirectX::XMStoreFloat4(&rotation, ComputeWorldRotationVector());
-					rotationEuler = CommonUtility::DirectXMathExtend::ToEulerAngle(rotation).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-					updateBits &= ~UpdateBits::ROTATION;
-				}
-			}
-
-			void XM_CALLCONV Transform::UpdatePosition()
-			{
-				if (updateBits & UpdateBits::POSITION)
-				{
-					DirectX::XMStoreFloat2(&position, ComputeWorldPositionVector());
-					updateBits &= ~UpdateBits::POSITION;
-				}
-			}
-
-			void XM_CALLCONV Transform::UpdateScaleMatrix()
-			{
-				if (updateBits & UpdateBits::SCALE_MATRIX)
-				{
-					float worldRatio = EngineConfig::Instance()->WorldRatio();
 					DirectX::XMStoreFloat4x4(&scaleMatrix, DirectX::XMMatrixScaling(scale.x * worldRatio, scale.y * worldRatio, 1.0f));
-					updateBits &= ~UpdateBits::SCALE_MATRIX;
 				}
-			}
 
-			void XM_CALLCONV Transform::UpdateRotationMatrix()
-			{
-				if (updateBits & UpdateBits::ROTATION_MATRIX)
+				if (updateBits & TRANSLATION_MATRIX)
 				{
-					DirectX::XMStoreFloat4x4(&rotationMatrix, DirectX::XMMatrixRotationQuaternion(DirectX::XMLoadFloat4(&rotation)));
-					updateBits &= ~UpdateBits::ROTATION_MATRIX;
-				}
-			}
-
-			void XM_CALLCONV Transform::UpdateTranslationMatrix()
-			{
-				if (updateBits & UpdateBits::TRANSLATION_MATRIX)
-				{
-					float worldRatio = EngineConfig::Instance()->WorldRatio();
 					DirectX::XMStoreFloat4x4(&translationMatrix, DirectX::XMMatrixTranslation(position.x * worldRatio, position.y * worldRatio, 0.0f));
-					updateBits &= ~UpdateBits::TRANSLATION_MATRIX;
 				}
-			}
 
-			void XM_CALLCONV Transform::UpdateWorldMatrix()
-			{
-				// 월드 좌표계 행렬 갱신(ScaleMatrix * RotationMatrix(Quaternion) * TanslationMatrix)
-				DirectX::XMStoreFloat4x4(&worldMatrix, DirectX::XMLoadFloat4x4(&scaleMatrix) * DirectX::XMLoadFloat4x4(&rotationMatrix) * DirectX::XMLoadFloat4x4(&translationMatrix));
-				updateBits &= ~UpdateBits::WORLD_MATRIX;
-			}
-
-			void Transform::UpdateWorldSRTMatrices()
-			{
-				// 월드 좌표계 크기 행렬 갱신
-				UpdateScaleMatrix();
-
-				// 월드 좌표계 회전 행렬 갱신
-				UpdateRotationMatrix();
-
-				// 월드 좌표계 위치 행렬 갱신
-				UpdateTranslationMatrix();
-
-				// 월드 좌표계 행렬 갱신
-				UpdateWorldMatrix();
-			}
-
-			void Transform::UpdateLocalToWorldScale()
-			{
-				if (updateBits & UpdateBits::LOCAL_SCALE)
+				// 렌더링 배율은 루트에서 한 번만 적용한다. 자식은 부모의 실제 합성 행렬을 사용한다.
+				if (parent != nullptr)
 				{
-					localScale = scale;
-					updateBits &= ~UpdateBits::LOCAL_SCALE;
+					DirectX::XMStoreFloat4x4(&worldMatrix, DirectX::XMLoadFloat4x4(&localMatrix) * DirectX::XMLoadFloat4x4(&parent->worldMatrix));
 				}
-			}
-
-			void Transform::UpdateLocalToWorldRotation()
-			{
-				if (updateBits & UpdateBits::LOCAL_ROTATION)
-				{
-					localRotationEuler = rotationEuler;
-					localRotation = rotation;
-					updateBits &= ~UpdateBits::LOCAL_ROTATION;
-				}
-			}
-
-			void Transform::UpdateLocalToWorldPosition()
-			{
-				if (updateBits & UpdateBits::LOCAL_POSITION)
-				{
-					localPosition = position;
-					updateBits &= ~UpdateBits::LOCAL_POSITION;
-				}
-			}
-
-			void Transform::UpdateWorldToLocalScale()
-			{
-				if (updateBits & UpdateBits::SCALE)
-				{
-					scale = localScale;
-					updateBits &= ~UpdateBits::SCALE;
-				}
-			}
-
-			void Transform::UpdateWorldToLocalRotation()
-			{
-				if (updateBits & UpdateBits::ROTATION)
-				{
-					rotationEuler = localRotationEuler;
-					rotation = localRotation;
-					updateBits &= ~UpdateBits::ROTATION;
-				}
-			}
-
-			void Transform::UpdateWorldToLocalPosition()
-			{
-				if (updateBits & UpdateBits::POSITION)
-				{
-					position = localPosition;
-					updateBits &= ~UpdateBits::POSITION;
-				}
-			}
-
-			void XM_CALLCONV Transform::UpdateWorldFromLocal()
-			{
-				// 월드 좌표계 크기 값 갱신
-				UpdateWorldToLocalScale();
-				// 월드 좌표계 크기 행렬 갱신
-				UpdateScaleMatrix();
-
-				// 월드 좌표계 회전 값 갱신
-				UpdateWorldToLocalRotation();
-				// 월드 좌표계 회전 행렬 갱신
-				UpdateRotationMatrix();
-
-				// 월드 좌표계 위치 값 갱신
-				UpdateWorldToLocalPosition();
-				// 월드 좌표계 위치 행렬 갱신
-				UpdateTranslationMatrix();
-
-				// 월드 좌표계 갱신(World = Local)
-				UpdateWorldMatrix();
-			}
-
-			void XM_CALLCONV Transform::UpdateLocalFromWorld()
-			{
-				// 지역 좌표계 크기 값 갱신
-				UpdateLocalToWorldScale();
-				// 지역 좌표계 크기 행렬 갱신
-				UpdateLocalScaleMatrix();
-
-				// 지역 좌표계 회전 값 갱신
-				UpdateLocalToWorldRotation();
-				// 지역 좌표계 회전 행렬 갱신
-				UpdateLocalRotationMatrix();
-
-				// 지역 좌표계 위치 값 갱신
-				UpdateLocalToWorldPosition();
-				// 지역 좌표계 위치 행렬 갱신
-				UpdateLocalTranslationMatrix();
-
-				// 지역 좌표계 갱신(Local = World)
-				UpdateLocalMatrix();
-			}
-
-			void XM_CALLCONV Transform::UpdateLocalTransform()
-			{
-				// 부모가 존재하는 경우 부모의 월드 행렬에 영향을 받음
-				if (parent) // parent != nullptr
-				{
-#if NON_UNIFORM_SCALING // 지역 좌표계 행렬 분해(비균형 변형에 따라 분해 방식 차이 존재)
-					// 지역 좌표계 갱신
-					UpdateLocalMatrixFromParent();
-
-					// 지역 좌표계 크기 값 갱신
-					UpdateLocalScale();
-					// 지역 좌표계 크기 행렬 갱신
-					UpdateLocalScaleMatrix();
-
-					// 지역 좌표계 회전 값 갱신
-					UpdateLocalRotation();
-					// 지역 좌표계 회전 행렬 갱신
-					UpdateLocalRotationMatrix();
-
-					// 지역 좌표계 위치 값 갱신
-					UpdateLocalPosition();
-					// 지역 좌표계 위치 행렬 갱신
-					UpdateLocalTranslationMatrix();
-#else
-					// 지역 좌표계 갱신(WorldMatrix * Inverse Parent WorldMatrix)
-					DirectX::XMMATRIX localXMMatrix = DirectX::XMLoadFloat4x4(&worldMatrix) * DirectX::XMMatrixInverse(nullptr, DirectX::XMLoadFloat4x4(&parent->worldMatrix));
-					DirectX::XMStoreFloat4x4(&localMatrix, localXMMatrix);
-					updateBits &= ~UpdateBits::LOCAL_MATRIX;
-
-					// 지역 좌표계 행렬 -> 크기, 회전, 위치 분해
-					DirectX::XMVECTOR decomposeScaleVector, decomposeRotationVector, decomposePositionVector;
-					DirectX::XMMatrixDecompose(&decomposeScaleVector, &decomposeRotationVector, &decomposePositionVector, localXMMatrix);
-
-					// 지역 좌표계 크기 행렬 갱신
-					if (updateBits & UpdateBits::LOCAL_SCALE_MATRIX)
-					{
-						DirectX::XMStoreFloat4x4(&localScaleMatrix, DirectX::XMMatrixScalingFromVector(decomposeScaleVector) * EngineConfig::Instance()->InverseWorldRatio());
-						updateBits &= ~UpdateBits::LOCAL_SCALE_MATRIX;
-					}
-					// 지역 좌표계 크기 값 갱신
-					if (updateBits & UpdateBits::LOCAL_SCALE)
-					{
-						DirectX::XMStoreFloat2(&localScale, decomposeScaleVector);
-						updateBits &= ~UpdateBits::LOCAL_SCALE;
-					}
-
-					// 지역 좌표계 회전 행렬 갱신
-					if (updateBits & UpdateBits::LOCAL_ROTATION_MATRIX)
-					{
-						DirectX::XMStoreFloat4x4(&localRotationMatrix, DirectX::XMMatrixRotationQuaternion(decomposeRotationVector));
-						updateBits &= ~UpdateBits::LOCAL_ROTATION_MATRIX;
-					}
-					// 지역 좌표계 회전 값 갱신
-					if (updateBits & UpdateBits::LOCAL_ROTATION)
-					{
-						localRotationEuler = CommonUtility::DirectXMathExtend::ToEulerAngle(decomposeRotationVector).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-						DirectX::XMStoreFloat4(&localRotation, decomposeRotationVector);
-						updateBits &= ~UpdateBits::LOCAL_ROTATION;
-					}
-
-					// 지역 좌표계 위치 행렬 갱신
-					if (updateBits & UpdateBits::LOCAL_TRANSLATION_MATRIX)
-					{
-						DirectX::XMStoreFloat4x4(&localTranslationMatrix, DirectX::XMMatrixTranslationFromVector(decomposePositionVector) * EngineConfig::Instance()->InverseWorldRatio());
-						updateBits &= ~UpdateBits::LOCAL_TRANSLATION_MATRIX;
-					}
-					// 지역 좌표계 위치 값 갱신
-					if (updateBits & UpdateBits::LOCAL_POSITION)
-					{
-						DirectX::XMStoreFloat2(&localPosition, decomposePositionVector);
-						updateBits &= ~UpdateBits::LOCAL_POSITION;
-					}
-#endif
-				}
-				// 부모가 존재하지 않는 경우 월드 좌표계로 지역 좌표계를 갱신
 				else
 				{
-					// 지역 좌표계 갱신
-					UpdateLocalFromWorld();
+					const DirectX::XMMATRIX matrix = DirectX::XMLoadFloat4x4(&scaleMatrix)
+						* DirectX::XMLoadFloat4x4(&rotationMatrix)
+						* DirectX::XMLoadFloat4x4(&translationMatrix);
+					DirectX::XMStoreFloat4x4(&worldMatrix, matrix);
 				}
-			}
-
-			void XM_CALLCONV Transform::UpdateWorldTransform()
-			{
-				// 부모가 존재하는 경우 부모의 월드 행렬에 영향을 받음
-				if (parent) // parent != nullptr
-				{
-#if NON_UNIFORM_SCALING // 월드 좌표계 행렬 분해(비균형 변형에 따라 분해 방식 차이 존재)
-					// 월드 좌표계 행렬 갱신
-					UpdateWorldMatrixFromParent();
-
-					// 월드 좌표계 크기 값 갱신
-					UpdateScale();
-					// 월드 좌표계 크기 행렬 갱신
-					UpdateScaleMatrix();
-
-					// 월드 좌표계 회전 값 갱신
-					UpdateRotation();
-					// 월드 좌표계 회전 행렬 갱신
-					UpdateRotationMatrix();
-
-					// 월드 좌표계 위치 값 갱신
-					UpdatePosition();
-					// 월드 좌표계 위치 행렬 갱신
-					UpdateTranslationMatrix();
-#else
-					// 월드 좌표계 갱신(LocalMatrix * Parent WorldMatrix)
-					DirectX::XMMATRIX worldXMMatrix = DirectX::XMLoadFloat4x4(&localMatrix) * DirectX::XMLoadFloat4x4(&parent->worldMatrix);
-					DirectX::XMStoreFloat4x4(&worldMatrix, worldXMMatrix);
-					updateBits &= ~UpdateBits::WORLD_MATRIX;
-
-					// 월드 좌표계 행렬 -> 크기, 회전, 위치 분해
-					DirectX::XMVECTOR decomposeScaleVector, decomposeRotationVector, decomposePositionVector;
-					DirectX::XMMatrixDecompose(&decomposeScaleVector, &decomposeRotationVector, &decomposePositionVector, worldXMMatrix);
-
-					// 월드 좌표계 크기 행렬 갱신
-					if (updateBits & UpdateBits::SCALE_MATRIX)
-					{
-						DirectX::XMStoreFloat4x4(&scaleMatrix, DirectX::XMMatrixScalingFromVector(decomposeScaleVector) * EngineConfig::Instance()->InverseWorldRatio());
-						updateBits &= ~UpdateBits::SCALE_MATRIX;
-					}
-					// 월드 좌표계 크기 값 갱신
-					if (updateBits & UpdateBits::SCALE)
-					{
-						DirectX::XMStoreFloat2(&scale, decomposeScaleVector);
-						updateBits &= ~UpdateBits::SCALE;
-					}
-
-					// 월드 좌표계 회전 행렬 갱신
-					if (updateBits & UpdateBits::ROTATION_MATRIX)
-					{
-						DirectX::XMStoreFloat4x4(&rotationMatrix, DirectX::XMMatrixRotationQuaternion(decomposeRotationVector));
-						updateBits &= ~UpdateBits::ROTATION_MATRIX;
-					}
-					// 월드 좌표계 회전 값 갱신
-					if (updateBits & UpdateBits::ROTATION)
-					{
-						rotationEuler = CommonUtility::DirectXMathExtend::ToEulerAngle(decomposeRotationVector).z * CommonUtility::DirectXMathExtend::XM_RAD2DEG;
-						DirectX::XMStoreFloat4(&rotation, decomposeRotationVector);
-						updateBits &= ~UpdateBits::ROTATION;
-					}
-
-					// 월드 좌표계 위치 행렬 갱신
-					if (updateBits & UpdateBits::TRANSLATION_MATRIX)
-					{
-						DirectX::XMStoreFloat4x4(&translationMatrix, DirectX::XMMatrixTranslationFromVector(decomposePositionVector) * EngineConfig::Instance()->InverseWorldRatio());
-						updateBits &= ~UpdateBits::TRANSLATION_MATRIX;
-					}
-					// 월드 좌표계 위치 값 갱신
-					if (updateBits & UpdateBits::POSITION)
-					{
-						DirectX::XMStoreFloat2(&position, decomposePositionVector);
-						updateBits &= ~UpdateBits::POSITION;
-					}
-#endif
-				}
-				// 부모가 존재하지 않는 경우 지역 좌표계로 월드 좌표계를 갱신
-				else
-				{
-					// 월드 좌표계 갱신
-					UpdateWorldFromLocal();
-				}
-			}
-
-			void Transform::UpdateLocalScaleFromParent()
-			{
-				// 부모 트랜스폼이 없는 경우 : 지역 좌표계 == 월드 좌표계
-				if (!parent) // parent == nullptr
-					localScale = scale;
-				// 있으면 업데이트 비트 지역 좌표계 크기 값 설정
-				else
-					updateBits |= UpdateBits::LOCAL_SCALE;
-			}
-
-			void Transform::UpdateLocalRotationFromParent()
-			{
-				// 부모 트랜스폼이 없는 경우 : 지역 좌표계 == 월드 좌표계
-				if (!parent) // parent == nullptr
-				{
-					localRotationEuler = rotationEuler;
-					localRotation = rotation;
-				}
-				// 있으면 업데이트 비트 지역 좌표계 회전 값 설정
-				else
-				{
-					updateBits |= UpdateBits::LOCAL_ROTATION;
-				}
-			}
-
-			void Transform::UpdateLocalPositionFromParent()
-			{
-				// 부모 트랜스폼이 없는 경우 : 지역 좌표계 == 월드 좌표계
-				if (!parent) // parent == nullptr
-					localPosition = position;
-				// 있으면 업데이트 비트 지역 좌표계 위치 값 설정
-				else
-					updateBits |= UpdateBits::LOCAL_POSITION;
-			}
-
-			void XM_CALLCONV Transform::UpdateLocalMatrixFromParent()
-			{
-				// 지역 좌표계 갱신(WorldMatrix * Inverse Parent WorldMatrix)
-				DirectX::XMStoreFloat4x4(&localMatrix, DirectX::XMLoadFloat4x4(&worldMatrix) * DirectX::XMMatrixInverse(nullptr, DirectX::XMLoadFloat4x4(&parent->worldMatrix)));
-				updateBits &= ~UpdateBits::LOCAL_MATRIX;
-			}
-
-			void Transform::UpdateScaleFromParent()
-			{
-				// 부모 트랜스폼이 없는 경우 : 월드 좌표계 = 지역 좌표계
-				if (!parent) // parent == nullptr
-					scale = localScale;
-				// 있으면 업데이트 비트 월드 좌표계 크기 값 설정
-				else
-					updateBits |= UpdateBits::SCALE;
-			}
-
-			void Transform::UpdateRotationFromParent()
-			{
-				// 부모 트랜스폼이 없는 경우 : 월드 좌표계 = 지역 좌표계
-				if (!parent) // parent == nullptr
-				{
-					rotationEuler = localRotationEuler;
-					rotation = localRotation;
-				}
-				// 있으면 업데이트 비트 월드 좌표계 회전 값 설정
-				else
-				{
-					updateBits |= UpdateBits::ROTATION;
-				}
-			}
-
-			void Transform::UpdatePositionFromParent()
-			{
-				// 부모 트랜스폼이 없는 경우 : 월드 좌표계 = 지역 좌표계
-				if (!parent) // parent == nullptr
-					position = localPosition;
-				// 있으면 업데이트 비트 월드 좌표계 위치 값 설정
-				else
-					updateBits |= UpdateBits::POSITION;
-			}
-
-			void XM_CALLCONV Transform::UpdateWorldMatrixFromParent()
-			{
-				// 월드 좌표계 행렬 갱신(LocalMatrix * Parent WorldMatrix)
-				DirectX::XMStoreFloat4x4(&worldMatrix, DirectX::XMLoadFloat4x4(&localMatrix) * DirectX::XMLoadFloat4x4(&parent->worldMatrix));
-				updateBits &= ~UpdateBits::WORLD_MATRIX;
-			}
-
-			void Transform::ChildScaleUpdateBitSet()
-			{
-				// 월드 좌표계 행렬
-				// 월드 좌표계 크기 행렬, 월드 좌표계 크기
-				// 월드 좌표계 위치 행렬, 월드 좌표계 위치
-				for (Transform* child : childs)
-				{
-					child->updateBits |= UpdateBits::WORLD_MATRIX
-						| UpdateBits::SCALE_MATRIX | UpdateBits::SCALE
-						| UpdateBits::TRANSLATION_MATRIX | UpdateBits::POSITION;
-					ChildScaleUpdateBitSet();
-				}
-			}
-
-			void Transform::ChildRotationUpdateBitSet()
-			{
-				// 월드 좌표계 행렬
-				// 월드 좌표계 크기 행렬, 월드 좌표계 크기
-				// 월드 좌표계 회전 행렬, 월드 좌표계 회전
-				// 월드 좌표계 위치 행렬, 월드 좌표계 위치
-				for (Transform* child : childs)
-				{
-					child->updateBits |= UpdateBits::WORLD_MATRIX
-						| UpdateBits::SCALE_MATRIX | UpdateBits::SCALE
-						| UpdateBits::ROTATION_MATRIX | UpdateBits::ROTATION
-						| UpdateBits::TRANSLATION_MATRIX | UpdateBits::POSITION;
-					ChildRotationUpdateBitSet();
-				}
-			}
-
-			void Transform::ChildPositionUpdateBitSet()
-			{
-				// 월드 좌표계 행렬
-				// 월드 좌표계 위치 행렬, 월드 좌표계 위치
-				for (Transform* child : childs)
-				{
-					child->updateBits |= UpdateBits::WORLD_MATRIX
-						| UpdateBits::TRANSLATION_MATRIX | UpdateBits::POSITION;
-					ChildPositionUpdateBitSet();
-				}
-			}
-
-			void Transform::LocalScaleUpdateBitSet()
-			{
-				// 지역 좌표계 크기는 갱신 되었으므로 갱신 비트 Off
-				updateBits &= ~UpdateBits::LOCAL_SCALE;
-
-				// 지역 좌표계 행렬, 지역 좌표계 크기 행렬
-				// 월드 좌표계 행렬, 월드 좌표계 크기 행렬
-				updateBits |= UpdateBits::LOCAL_MATRIX | UpdateBits::LOCAL_SCALE_MATRIX | UpdateBits::WORLD_MATRIX | UpdateBits::SCALE_MATRIX;
-
-				ChildScaleUpdateBitSet();
-			}
-
-			void Transform::LocalRotationUpdateBitSet()
-			{
-				// 지역 좌표계 회전은 갱신 되었으므로 갱신 비트 Off
-				updateBits &= ~UpdateBits::LOCAL_ROTATION;
-
-				// 지역 좌표계 행렬, 지역 좌표계 회전 행렬
-				// 월드 좌표계 행렬, 월드 좌표계 회전 행렬
-				updateBits |= UpdateBits::LOCAL_MATRIX | UpdateBits::LOCAL_ROTATION_MATRIX | UpdateBits::WORLD_MATRIX | UpdateBits::ROTATION_MATRIX;
-
-				ChildRotationUpdateBitSet();
-			}
-
-			void Transform::LocalPositionUpdateBitSet()
-			{
-				// 지역 좌표계 위치는 갱신 되었으므로 갱신 비트 Off
-				updateBits &= ~UpdateBits::LOCAL_POSITION;
-
-				// 지역 좌표계 행렬, 지역 좌표계 위치 행렬
-				// 월드 좌표계 행렬, 월드 좌표계 위치 행렬
-				updateBits |= UpdateBits::LOCAL_MATRIX | UpdateBits::LOCAL_TRANSLATION_MATRIX | UpdateBits::WORLD_MATRIX | UpdateBits::TRANSLATION_MATRIX;
-
-				ChildPositionUpdateBitSet();
-			}
-
-			void Transform::ScaleUpdateBitSet()
-			{
-				// 월드 좌표계 크기는 갱신 되었으므로 갱신 비트 Off
-				updateBits &= ~UpdateBits::SCALE;
-
-				// 월드 좌표계 행렬, 월드 좌표계 크기 행렬
-				// 지역 좌표계 행렬, 지역 좌표계 크기 행렬
-				updateBits |= UpdateBits::WORLD_MATRIX | UpdateBits::SCALE_MATRIX | UpdateBits::LOCAL_MATRIX | UpdateBits::LOCAL_SCALE_MATRIX;
-
-				ChildScaleUpdateBitSet();
-			}
-
-			void Transform::RotationUpdateBitSet()
-			{
-				// 월드 좌표계 회전은 갱신 되었으므로 갱신 비트 Off
-				updateBits &= ~UpdateBits::ROTATION;
-
-				// 월드 좌표계 행렬, 월드 좌표계 회전 행렬
-				// 지역 좌표계 행렬, 지역 좌표계 회전 행렬
-				updateBits |= UpdateBits::WORLD_MATRIX | UpdateBits::ROTATION_MATRIX | UpdateBits::LOCAL_MATRIX | UpdateBits::LOCAL_ROTATION_MATRIX;
-
-				ChildRotationUpdateBitSet();
-			}
-
-			void Transform::PositionUpdateBitSet()
-			{
-				// 지역 좌표계 크기는 갱신 되었으므로 갱신 비트 Off
-				updateBits &= ~UpdateBits::LOCAL_SCALE;
-
-				// 지역 좌표계 행렬, 지역 좌표계 위치 행렬
-				// 월드 좌표계 행렬, 월드 좌표계 위치 행렬
-				updateBits |= UpdateBits::WORLD_MATRIX | UpdateBits::TRANSLATION_MATRIX | UpdateBits::LOCAL_MATRIX | UpdateBits::LOCAL_TRANSLATION_MATRIX;
-
-				ChildScaleUpdateBitSet();
-			}
-
-			DirectX::XMVECTOR Transform::ComputeLocalScaleVector()
-			{
-				DirectX::XMVECTOR quaternion = ComputeWorldRotationVector();
-				DirectX::XMVECTOR scaleVector = DirectX::XMLoadFloat2(&scale);
-				DirectX::XMVECTOR x = DirectX::XMVector3Rotate(DirectX::XMVectorSet(DirectX::XMVectorGetX(scaleVector), 0.0f, 0.0f, 0.0f), quaternion);
-				DirectX::XMVECTOR y = DirectX::XMVector3Rotate(DirectX::XMVectorSet(0.0f, DirectX::XMVectorGetY(scaleVector), 0.0f, 0.0f), quaternion);
-				DirectX::XMVECTOR z = DirectX::XMVector3Rotate(DirectX::XMVectorSet(0.0f, 0.0f, DirectX::XMVectorGetZ(scaleVector), 0.0f), quaternion);
-
-				DirectX::XMMATRIX rotationScaleMatrix = DirectX::XMMatrixSet
-				(
-					DirectX::XMVectorGetX(x), DirectX::XMVectorGetY(x), DirectX::XMVectorGetZ(x), 0.0f,
-					DirectX::XMVectorGetX(y), DirectX::XMVectorGetY(y), DirectX::XMVectorGetZ(y), 0.0f,
-					DirectX::XMVectorGetX(z), DirectX::XMVectorGetY(z), DirectX::XMVectorGetZ(z), 0.0f,
-					0.0f, 0.0f, 0.0f, 1.0f
-				);
-
-				// LocalRotationMatrix 이지만 ScaleMatrix는 1.0f 1.0f 1.0f Scale과 같아서 생략
-				DirectX::XMMATRIX scaleRotationMatrix = DirectX::XMMatrixRotationQuaternion(DirectX::XMLoadFloat4(&localRotation));
-				if (parent)
-					scaleRotationMatrix *= parent->ComputeWorldScaleRotationMatrix();
-				
-				//  R * S * S^-1 * R^-1
-				DirectX::XMMATRIX localScaleRotationMatrix = rotationScaleMatrix * DirectX::XMMatrixInverse(nullptr, scaleRotationMatrix);
-
-				return DirectX::XMVectorSet
-				(
-					DirectX::XMVectorGetX(localScaleRotationMatrix.r[0]),
-					DirectX::XMVectorGetY(localScaleRotationMatrix.r[1]),
-					DirectX::XMVectorGetZ(localScaleRotationMatrix.r[2]),
-					DirectX::XMVectorGetW(localScaleRotationMatrix.r[3])
-				);
-			}
-
-			DirectX::XMVECTOR XM_CALLCONV Transform::ComputeLocalRotationVector()
-			{
-				// 부모가 없으면 변경하려는 회전 값이 월드 회전 값임
-				if (!parent) // parent == nullptr
-					return DirectX::XMLoadFloat4(&rotation);
-
-				// 지역 좌표계 회전 값 = 현재 회전 값 * 부모의 역 회전 값
-				return DirectX::XMQuaternionMultiply(DirectX::XMLoadFloat4(&rotation), DirectX::XMQuaternionInverse(parent->ComputeWorldRotationVector()));
-			}
-
-			DirectX::XMVECTOR XM_CALLCONV Transform::ComputeLocalPositionVector()
-			{
-				DirectX::XMVECTOR localPosition = DirectX::XMLoadFloat2(&position);
-				if (parent) // parent != nullptr
-					localPosition = parent->ComputeInverseTransformPositionVector(localPosition);
-
-				return localPosition;
-			}
-
-			DirectX::XMVECTOR XM_CALLCONV Transform::ComputeInverseTransformPositionVector(DirectX::FXMVECTOR positionVector)
-			{
-				DirectX::XMVECTOR inversePosition = positionVector;
-				if (parent) // parent != nullptr
-					inversePosition = parent->ComputeInverseTransformPositionVector(inversePosition);
-
-				// S * R * T 순으로 행렬 곱셈을 하므로 역으로 변환을 적용
-				// 역 위치 (-T)
-				inversePosition -= DirectX::XMLoadFloat2(&localPosition);
-				// 역 회전 (R^-1) 곱셈
-				inversePosition = DirectX::XMVector3Rotate(inversePosition, DirectX::XMQuaternionInverse(DirectX::XMLoadFloat4(&localRotation)));
-				// 역 크기 (1 / S)
-				inversePosition /= DirectX::XMLoadFloat2(&localScale);
-
-				return inversePosition;
-			}
-
-			DirectX::XMVECTOR XM_CALLCONV Transform::ComputeLossyScaleVector()
-			{
-				// 크기 * 회전 행렬과 역 회전 값 행렬을 곱하여 행렬에 회전 제거 (S * R * R^-1)
-				DirectX::XMMATRIX scaleSkewMatrix = ComputeWorldScaleRotationMatrix() * DirectX::XMMatrixRotationQuaternion(DirectX::XMQuaternionInverse(ComputeWorldRotationVector()));
-
-				// 크기 왜곡 행렬에서 크기값 반환
-				return DirectX::XMVectorSet
-				(
-					DirectX::XMVectorGetX(scaleSkewMatrix.r[0]),
-					DirectX::XMVectorGetY(scaleSkewMatrix.r[1]),
-					DirectX::XMVectorGetZ(scaleSkewMatrix.r[2]),
-					DirectX::XMVectorGetW(scaleSkewMatrix.r[3])
-				);
-			}
-
-			DirectX::XMVECTOR XM_CALLCONV Transform::ComputeWorldRotationVector()
-			{
-				// 현재 트랜스폼의 지역 회전 값(쿼터니언)을 가져옴
-				DirectX::XMVECTOR quaternion = DirectX::XMLoadFloat4(&localRotation);
-
-				// 부모 트랜스폼으로 올라가면서 쿼터니언 곱셈
-				Transform* iterator = parent;
-				while (iterator) // iterator != nullptr
-				{
-					// 쿼터니언 곱셈 연산 (내부에서 곱셈 Q2 * Q1)
-					quaternion = DirectX::XMQuaternionMultiply(quaternion, DirectX::XMLoadFloat4(&iterator->localRotation));
-					iterator = iterator->parent;
-				}
-
-				// 계산된 월드 좌표계 회전(쿼터니언) 반환
-				return quaternion;
-			}
-
-			DirectX::XMVECTOR XM_CALLCONV Transform::ComputeWorldPositionVector()
-			{
-				// 현재 트랜스폼의 지역 위치 값을 가져옴
-				DirectX::XMVECTOR position = DirectX::XMLoadFloat2(&localPosition);
-
-				// 부모 트랜스폼으로 올라가면서 위치 계산
-				Transform* iterator = parent;
-				while (iterator) // iterator != nullptr
-				{
-					// 부모 지역 좌표계 크기 곱셈
-					position *= DirectX::XMLoadFloat2(&iterator->localScale);
-					// 부모 지역 좌표계 회전 곱셈(벡터 * 쿼터니언)
-					position = DirectX::XMVector3Rotate(position, DirectX::XMLoadFloat4(&iterator->localRotation));
-					// 부모 지역 좌표계 위치 덧셈
-					position += DirectX::XMLoadFloat2(&iterator->localPosition);
-
-					iterator = iterator->parent;
-				}
-
-				// 계산된 월드 좌표계 위치 반환
-				return position;
-			}
-
-			DirectX::XMMATRIX XM_CALLCONV Transform::ComputeWorldScaleRotationMatrix()
-			{
-				// LocalScaleMatrix * LocalRotationMatrix
-				DirectX::XMMATRIX scaleRotationMatrix = DirectX::XMMatrixScaling(localScale.x, localScale.y, 1.0f) * DirectX::XMMatrixRotationQuaternion(DirectX::XMLoadFloat4(&localRotation));
-
-				// 부모 트랜스폼으로 올라가면서 크기 * 회전 행렬을 곱해줌
-				Transform* iterator = parent;
-				if (iterator) // iterator != nullptr
-				{
-					// (S * R) * (Parent (S * R))
-					scaleRotationMatrix *= iterator->ComputeWorldScaleRotationMatrix(); // 재귀
-				}
-
-				// 계산된 월드 좌표계 회전 크기 행렬 반환
-				return scaleRotationMatrix;
 			}
 		} // Component
 	} // GameObject
-} // Game
+} // Engine
